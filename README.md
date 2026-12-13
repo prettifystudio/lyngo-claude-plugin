@@ -93,11 +93,22 @@ already set up.
 | `lyngo logout` | Revokes the token and deletes it from this machine |
 | `lyngo whoami` | The account, the token prefix and your workspaces |
 | `lyngo init` | Connects the repository (see above). Flags: `--languages`, `--workspace`, `--yes`, `--github`, `--no-wait`, `--no-install` |
-| `lyngo localize` | Localizes and translates what changed in the working tree, as server jobs of up to 100 files. It sends the catalogs and Laravel's `lang/<code>/*.php` with the files, and prints what the server skipped or left untranslated. Flags: `--all` (the whole repository, in batches), `--languages`, `--no-translate`, `--dry`, `--hook` (the Claude Code Stop hook) |
+| `lyngo localize` | Localizes and translates what changed in the working tree, as server jobs of up to 100 files. It sends the catalogs and Laravel's `lang/<code>/*.php` with the files, and prints what the server skipped or left untranslated. Flags: `--all` (the whole repository, in batches), `--languages`, `--no-translate`, `--dry`, `--hook` (the Claude Code Stop hook), `--no-format` |
 | `lyngo translate <code>…` | Fills every key a language's catalog lacks, from the primary catalog, as server jobs of 100 keys |
 | `lyngo check <file>` | The user-facing strings of one file |
 | `lyngo lookup <text>…` | For each text: the key exists, similar keys, refused, the languages that have it. It reads the working tree's JSON catalogs first, so a key a run added and nobody pushed yet counts |
 | `lyngo status` | The project as Lyngo knows it |
+
+After `localize`, `translate` and `init` write files, the CLI runs your
+project's own formatter on those files only, so a formatting check in CI stays
+green. For JS, TS, Vue, JSON and CSS files it takes the first of Vite+ (`vp fmt`),
+Biome, Prettier and oxfmt that your project both configures and has in
+`node_modules/.bin`. For PHP files it runs `vendor/bin/pint` when composer.json
+lists `laravel/pint` and the project has a `pint.json` or a script that runs Pint.
+Blade views are not formatted. Nothing is installed or downloaded, and a tool
+whose config is missing is never run. A failure or a time out (60 s) keeps the
+files as written, and one line says so. `--no-format` or `LYNGO_NO_FORMAT=1`
+turns it off.
 
 Configuration: `LYNGO_HOST` (default `https://lyngo.app`), `LYNGO_TOKEN`
 (otherwise `~/.config/lyngo/token`), `LYNGO_JOB_TIMEOUT` (seconds to wait for

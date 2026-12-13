@@ -1384,6 +1384,30 @@ test('localize --hook prints one JSON object: a line for the person, the report 
   assert.doesNotMatch(g(repo, 'status', '--porcelain', '--untracked-files=all'), /lyngo-hook/);
 });
 
+test('localize runs the project\'s formatter on the files it changed; the hook state keeps the formatted sha1; --no-format runs none', async () => {
+  loggedIn();
+  const repo = helloRepo();
+  fs.writeFileSync(path.join(repo, '.prettierrc'), '{}\n');
+  const log = path.join(repo, '..', 'prettier.log');
+  fs.mkdirSync(path.join(repo, 'node_modules', '.bin'), { recursive: true });
+  // The fake prettier adds a line to each file it gets, as a formatter would change it.
+  fs.writeFileSync(path.join(repo, 'node_modules', '.bin', 'prettier'), `#!/bin/sh\necho "$*" >> "${log}"\nfor f in "$@"; do case "$f" in --*) ;; *) echo '// formatted' >> "$f";; esac; done\n`, { mode: 0o755 });
+  const r = await run(['localize', '--hook'], { cwd: repo, input: STOP });
+  assert.equal(r.code, 0, r.out);
+  assert.match(JSON.parse(r.stdout).hookSpecificOutput.additionalContext, /\n {2}files changed: 1\n {2}Formatted 1 file with prettier\.\n/);
+  assert.equal(fs.readFileSync(log, 'utf8'), '--write --ignore-unknown resources/js/Hello.tsx\n');
+  const file = path.join(repo, 'resources', 'js', 'Hello.tsx');
+  assert.equal(fs.readFileSync(file, 'utf8'), "export const Hello = () => <p>{t('Hello')}</p>;\n// formatted\n");
+  assert.deepEqual(JSON.parse(fs.readFileSync(hookState(repo), 'utf8')), { 'resources/js/Hello.tsx': sha1(file) }, 'the next stop does not send the formatted file again');
+
+  fs.writeFileSync(file, 'export const Hello = () => <p>Hello</p>;\n');
+  reset();
+  const off = await run(['localize', '--no-format'], { cwd: repo });
+  assert.equal(off.code, 0, off.out);
+  assert.doesNotMatch(off.stdout, /Formatted|formatter/);
+  assert.equal(fs.readFileSync(log, 'utf8').split('\n').length, 2, 'not called again');
+});
+
 test('localize --hook stays silent while Claude is already continuing for a stop hook', async () => {
   loggedIn();
   const repo = helloRepo();

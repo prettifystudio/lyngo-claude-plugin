@@ -8,7 +8,7 @@
 //   lyngo whoami                                  who the token belongs to
 //   lyngo init [--languages fr,de] [--primary en] [--workspace <name>] [--yes] [--github] [--wait] [--no-wait] [--no-install]
 //                                                 connect this repository: project, scaffolding, languages, agent hook
-//   lyngo localize [--all] [--languages fr,de] [--no-translate] [--dry] [--hook]
+//   lyngo localize [--all] [--languages fr,de] [--no-translate] [--dry] [--hook] [--no-format]
 //                                                 localize (+ translate) the working tree's changes
 //   lyngo check <file>                            the user-facing strings of one file
 //   lyngo lookup <text> [<text>…]                 the keys the project has for these texts
@@ -628,7 +628,7 @@ async function scaffold(project, opts = {}) {
     }
     const d = expect(r, 200);
     // The notes are read with or without a patch: the project brief init built is one of them.
-    if (!d.patch || !d.patch.trim()) { console.log('Scaffolding: nothing to add.'); for (const n of d.notes || []) console.log('  ' + n); return; }
+    if (!d.patch || !d.patch.trim()) { console.log('Scaffolding: nothing to add.'); for (const n of d.notes || []) console.log('  ' + n); return []; }
     const tmp = path.join(os.tmpdir(), `lyngo-scaffold-${Date.now()}.patch`);
     fs.writeFileSync(tmp, d.patch);
     try {
@@ -636,14 +636,14 @@ async function scaffold(project, opts = {}) {
     } catch (e) {
       console.error(`lyngo: the scaffolding patch did not apply (${(e.stderr || '').toString().trim()}). It is at ${tmp}`);
       process.exitCode = 1;
-      return;
+      return [];
     }
     fs.unlinkSync(tmp);
     console.log('Scaffolding applied:');
     for (const f of d.files || []) console.log('  ' + f);
     for (const n of d.notes || []) console.log('  ' + n);
     if (d.install_command) install(d.install_command, opts);
-    return;
+    return patchPaths(d.patch);
   }
   fail('the server kept asking for more files. Run lyngo init again.');
 }
@@ -818,8 +818,9 @@ async function init(opts) {
   project = await chooseLanguages(project, opts);
   // The scaffolding patch and the new catalogs: no other Lyngo run at the same time.
   await holdLock(top, 'init');
-  await scaffold(project, opts);
-  await fillMissingCatalogs(project, opts);
+  const written = await scaffold(project, opts);
+  written.push(...await fillMissingCatalogs(project, opts));
+  for (const line of formatFiles(top, written, { opts })) console.log(line);
   console.log('Done. Build as usual; lyngo localize runs when your agent finishes, or run it yourself before committing.');
 }
 
@@ -830,16 +831,18 @@ async function fillMissingCatalogs(project, opts) {
   const folder = catalogFolder(project);
   const primary = project.primary_language || 'en';
   const primaryPath = path.join(folder, primary + '.json');
-  if (!readIfFile(primaryPath)) return;
+  if (!readIfFile(primaryPath)) return [];
   const targets = (project.languages || []).filter((l) => l !== primary);
   const missing = targets.filter((l) => !readIfFile(path.join(folder, l + '.json')));
-  if (!missing.length) return;
+  if (!missing.length) return [];
   const keys = Object.keys(parseCatalog(primaryPath) || {}).length;
   console.log(`No catalog yet for ${missing.join(', ')}: ${folder}/<code>.json is missing, and ${primary}.json holds ${keys} keys that need translating.`);
   const go = opts.yes ? 'y' : await ask(`Translate ${missing.length === 1 ? 'it' : 'them'} now? [Y/n] `);
-  if (go !== null && go !== '' && !/^y/i.test(go)) { console.log(`Later: lyngo translate ${missing.join(' ')}`); return; }
-  if (go === null) { console.log(`Run: lyngo translate ${missing.join(' ')}`); return; }
-  for (const code of missing) await translateLanguage(code, project);
+  if (go !== null && go !== '' && !/^y/i.test(go)) { console.log(`Later: lyngo translate ${missing.join(' ')}`); return []; }
+  if (go === null) { console.log(`Run: lyngo translate ${missing.join(' ')}`); return []; }
+  const written = [];
+  for (const code of missing) written.push(...await translateLanguage(code, project));
+  return written;
 }
 
 function catalogFolder(project) { return ((project.i18n && project.i18n.catalog_folder) || 'lang').replace(/\/+$/, ''); }
@@ -908,10 +911,12 @@ async function translate(opts) {
   await holdLock(top, 'translate');
   const st = await call('status', {});
   const project = { primary_language: st.primary_language, languages: [st.primary_language, ...(st.languages || [])], i18n: st.i18n };
+  const written = [];
   for (const code of codes) {
     if (!project.languages.includes(code)) fail(`${code} is not one of the project's languages (${project.languages.join(', ')}). Add it with lyngo init --languages.`);
-    await translateLanguage(code, project);
+    written.push(...await translateLanguage(code, project));
   }
+  for (const line of formatFiles(top, written, { opts })) console.log(line);
 }
 
 async function translateLanguage(code, project) {
@@ -923,7 +928,7 @@ async function translateLanguage(code, project) {
   if (!source) fail(`${primaryPath} is missing or not valid JSON.`);
   const current = parseCatalog(targetPath) || {};
   const missing = Object.keys(source).filter((k) => !(k in current) || String(current[k]).trim() === '');
-  if (!missing.length) { console.log(`${code}: complete, ${Object.keys(source).length} keys.`); return; }
+  if (!missing.length) { console.log(`${code}: complete, ${Object.keys(source).length} keys.`); return []; }
   let translated = 0, memory = 0, flagged = [];
   const warnings = new Set();
   // Each chunk is one job on the server; the returned catalog carries forward.
@@ -946,6 +951,7 @@ async function translateLanguage(code, project) {
   console.log(`${process.stdout.isTTY ? '\r' : ''}${code}: ${translated} translated, ${memory} from memory${flaggedText} -> ${targetPath}`);
   for (const line of flaggedLines(flagged)) console.log(line);
   for (const line of warningLines(warnings)) console.log(line);
+  return [targetPath];
 }
 
 // ── onboard: the "copy this into your agent" path ──────────────────────────
@@ -1067,12 +1073,13 @@ async function onboard(opts) {
   // 5. Setup as a patch, 6. the hook, missing catalogs.
   step(5, 'Applying the i18n setup');
   await holdLock(top, 'onboard');
-  await scaffold(project, opts);
+  const written = await scaffold(project, opts);
   await report('setup', 'done', detected.summary || 'ready');
   step(6, 'Wiring the agent');
   setUpClaudeCode(top, remote);
   await report('hook', 'done', findOnPath('claude') ? 'Stop hook and MCP server registered' : 'no Claude Code here; run lyngo localize before committing');
-  await fillMissingCatalogs(project, { yes: true });
+  written.push(...await fillMissingCatalogs(project, { yes: true }));
+  for (const line of formatFiles(top, written, { opts })) console.log('  ' + line);
 
   // 7. The first localized change.
   step(7, 'Localizing a first change');
@@ -1279,6 +1286,102 @@ const FRONTEND_FILE = /\.(?:jsx?|tsx?|vue|svelte)$/;
 const LOCKFILES = [['pnpm-lock.yaml', 'pnpm'], ['yarn.lock', 'yarn'], ['bun.lock', 'bun'], ['bun.lockb', 'bun']];
 const packageManager = () => (LOCKFILES.find(([f]) => fs.existsSync(f)) || [null, 'npm'])[1];
 
+// ── the project's own formatter, on the files a run wrote ──────────────────
+// Lyngo's edits do not follow the project's formatter, so a formatting check in
+// its CI fails (ai-Personal-Task-Manager, 2026-12-13: vp check named 48 files,
+// pint 2). After a run writes files, the formatter the project already has runs
+// on those files only. Nothing is installed and nothing is downloaded: the binary
+// must be in node_modules/.bin or vendor/bin. A tool runs only when the project
+// configures it (a config file, or its scripts name it), never because its binary
+// is there: a project that does not format its files would get a whole file of
+// changes in each file Lyngo touched. Each tool gets the paths and applies its own
+// ignore rules. A failure or a time out keeps the files as written.
+const FORMAT_TIMEOUT_MS = 60 * 1000; // per call
+const FORMAT_BATCH = 100; // files per call
+// Claude Code stops a hook after 10 minutes. The hook formats only before this point.
+const HOOK_FORMAT_UNTIL_MS = 8 * 60 * 1000;
+const HOOK_FORMAT_START = Date.now();
+const JS_CODE = /\.(?:[cm]?[jt]sx?|json|jsonc|css|scss|less)$/;
+const readJson = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return null; } };
+const anyFile = (top, names) => names.some((n) => fs.existsSync(path.join(top, n)));
+const VITE_CONFIGS = ['ts', 'js', 'mts', 'mjs', 'cts', 'cjs'].map((e) => `vite.config.${e}`);
+const PRETTIER_CONFIGS = ['.prettierrc', '.prettierrc.json', '.prettierrc.json5', '.prettierrc.yaml', '.prettierrc.yml', '.prettierrc.toml', '.prettierrc.js', '.prettierrc.cjs', '.prettierrc.mjs', '.prettierrc.ts', 'prettier.config.js', 'prettier.config.cjs', 'prettier.config.mjs', 'prettier.config.ts'];
+// The JS formatters, in order; the first one configured and installed formats the JS files.
+const JS_FORMATTERS = [
+  { name: 'vp', files: /\.(?:[cm]?[jt]sx?|json|jsonc|css|scss|less|vue)$/, args: ['fmt', '--write', '--no-error-on-unmatched-pattern'],
+    configured: (top) => anyFile(top, ['.oxfmtrc.json', '.oxfmtrc.jsonc']) || VITE_CONFIGS.some((f) => /\bfmt\s*:/.test(readIfFile(path.join(top, f)) || '')) },
+  { name: 'biome', files: JS_CODE, args: ['format', '--write', '--no-errors-on-unmatched'], configured: (top) => anyFile(top, ['biome.json', 'biome.jsonc']) },
+  { name: 'prettier', files: /\.(?:[cm]?[jt]sx?|json|jsonc|css|scss|less|vue|svelte)$/, args: ['--write', '--ignore-unknown'],
+    configured: (top, pkg) => anyFile(top, PRETTIER_CONFIGS) || !!(pkg && (pkg.prettier || pkg.devDependencies?.prettier || pkg.dependencies?.prettier)) },
+  { name: 'oxfmt', files: JS_CODE, args: ['--write', '--no-error-on-unmatched-pattern'], configured: (top) => anyFile(top, ['.oxfmtrc.json', '.oxfmtrc.jsonc']) },
+];
+// Pint formats PHP; a Blade view is no PHP file for it (its own finder leaves views out).
+const PINT = { files: /^(?!.*\.blade\.php$).*\.php$/,
+  configured: (top, composer) => fs.existsSync(path.join(top, 'pint.json')) || /\bpint\b/.test(JSON.stringify(composer?.scripts || {})) };
+const JS_SCRIPTS = ['format', 'fmt', 'format:fix', 'lint:fix', 'check:fix', 'ci:check'];
+const PHP_SCRIPTS = ['format', 'fmt', 'lint', 'pint', 'ci:check'];
+
+// The command a person runs to format by hand: the first script of these names, or null.
+function formatScript(top, kind) {
+  if (kind === 'php') {
+    const s = readJson(path.join(top, 'composer.json'))?.scripts || {};
+    const name = PHP_SCRIPTS.find((n) => s[n]);
+    return name ? `composer ${name}` : null;
+  }
+  const s = readJson(path.join(top, 'package.json'))?.scripts || {};
+  const name = JS_SCRIPTS.find((n) => s[n]);
+  return name ? `${(LOCKFILES.find(([f]) => fs.existsSync(path.join(top, f))) || [null, 'npm'])[1]} run ${name}` : null;
+}
+
+// Which tool formats which of these files: [{ tool, bin, files }], and the files of a kind no tool takes.
+function detectFormatters(top, files) {
+  const pkg = readJson(path.join(top, 'package.json'));
+  const composer = readJson(path.join(top, 'composer.json'));
+  const installed = (dir, name) => { const p = path.join(top, dir, name); return fs.existsSync(p) ? p : null; };
+  const plans = [];
+  const unformatted = { js: [], php: [] };
+  const jsFiles = files.filter((p) => /\.(?:[cm]?[jt]sx?|json|jsonc|css|scss|less|vue|svelte)$/.test(p));
+  const js = JS_FORMATTERS.find((t) => installed('node_modules/.bin', t.name) && t.configured(top, pkg));
+  const jsTaken = js ? jsFiles.filter((p) => js.files.test(p)) : [];
+  if (jsTaken.length) plans.push({ tool: js.name, kind: 'js', bin: installed('node_modules/.bin', js.name), args: js.args, files: jsTaken });
+  if (!js) unformatted.js = jsFiles.filter((p) => JS_CODE.test(p) || /\.(?:vue|svelte)$/.test(p));
+  const phpFiles = files.filter((p) => PINT.files.test(p));
+  const lists = { ...(composer?.require || {}), ...(composer?.['require-dev'] || {}) };
+  const pint = installed('vendor/bin', 'pint');
+  if (phpFiles.length && pint && lists['laravel/pint'] && PINT.configured(top, composer)) plans.push({ tool: 'pint', kind: 'php', bin: pint, args: [], files: phpFiles });
+  else unformatted.php = phpFiles;
+  return { plans, unformatted };
+}
+
+// Runs the project's formatter on the files a run wrote; returns the report lines.
+// until: the time (Date.now()) after which no call starts; each call ends by then too.
+function formatFiles(top, written, { opts = {}, until = Infinity } = {}) {
+  if (opts['no-format'] || opts.dry || process.env.LYNGO_NO_FORMAT === '1') return [];
+  const files = [...new Set(written)].filter((p) => fs.existsSync(path.join(top, p))).sort();
+  if (!files.length) return [];
+  const { plans, unformatted } = detectFormatters(top, files);
+  const n = (count) => `${count} file${count === 1 ? '' : 's'}`;
+  const notRun = (count, kind) => {
+    const how = formatScript(top, kind);
+    return `Your formatter was not run on the ${n(count)} Lyngo changed${how ? `: run ${how}` : ''}.`;
+  };
+  const lines = [];
+  for (const plan of plans) {
+    let ok = true;
+    for (let i = 0; ok && i < plan.files.length; i += FORMAT_BATCH) {
+      const left = until - Date.now();
+      if (left < 5000) { ok = false; break; }
+      try {
+        execFileSync(plan.bin, [...plan.args, ...plan.files.slice(i, i + FORMAT_BATCH)], { cwd: top, stdio: ['ignore', 'pipe', 'pipe'], timeout: Math.min(FORMAT_TIMEOUT_MS, left), killSignal: 'SIGKILL', maxBuffer: 64 * 1024 * 1024 });
+      } catch { ok = false; }
+    }
+    lines.push(ok ? `Formatted ${n(plan.files.length)} with ${plan.tool}.` : notRun(plan.files.length, plan.kind));
+  }
+  // No formatter for these files: a line only when the project has a script that formats them.
+  for (const kind of ['js', 'php']) if (unformatted[kind].length && formatScript(top, kind)) lines.push(notRun(unformatted[kind].length, kind));
+  return lines;
+}
+
 async function localize(opts) {
   const top = root();
   process.chdir(top);
@@ -1467,6 +1570,10 @@ async function localize(opts) {
       say(`  batch ${batch}: ${done}/${total} files, ${got} string${got === 1 ? '' : 's'} localized`);
     }
   }
+  // The formatter runs before the hook state is saved: a file it changed keeps its
+  // new sha1, so the next stop does not send it again as an edit.
+  const formatLines = formatFiles(top, changedPaths, { opts, until: opts.hook ? HOOK_FORMAT_START + HOOK_FORMAT_UNTIL_MS : Infinity });
+  for (const p of Object.keys(recorded)) if (changedPaths.has(p)) recorded[p] = sha1(p);
   saveHookState(true);
   // A file whose block did not apply localized nothing.
   report.files = report.files.filter((f) => !failedPaths.has(f.path));
@@ -1478,6 +1585,7 @@ async function localize(opts) {
   const editedCatalogs = changedPaths.size - editedFiles.length;
   const changedLine = [editedFiles.length ? `files changed: ${editedFiles.length}` : '', editedCatalogs ? `catalogs changed: ${editedCatalogs}` : ''].filter(Boolean).join(', ');
   if (changedLine) say(`  ${changedLine}`);
+  for (const line of formatLines) say(`  ${line}`);
   const enumParts = enumLabelParts(enumCounts);
   if (enumParts.length) say(`  enum labels: ${enumParts.join(', ')}`);
   if (opts['no-translate'] || (status.translate_on_localize === false && !Object.keys(report.languages).length)) say('  catalogs: not translated (keys only).');
@@ -1674,12 +1782,14 @@ const HELP = `lyngo ${VERSION}: localization for your repository, from the termi
                                     (--no-install: print the package install command instead of running it)
   lyngo onboard --run=<id> [--languages fr,de]
                                     the guided setup an agent follows, from lyngo.app/start; run it again to continue
-  lyngo localize [--all] [--languages fr,de] [--no-translate] [--dry] [--hook]
+  lyngo localize [--all] [--languages fr,de] [--no-translate] [--dry] [--hook] [--no-format]
                                     localize what changed in the working tree, and translate it
                                     (--no-translate: keys only; the project setting "Translate when localizing" is the default)
                                     (--all: the whole repository instead of the changed files, in batches of up to 100)
                                     (--hook: the Claude Code Stop hook; one JSON object, only files changed since the last run)
                                     (one Lyngo run at a time per repository: a run started by hand waits up to 2 minutes, the hook skips)
+                                    (after writing files, localize, translate and init run the project's own formatter
+                                    on them: vp, Biome, Prettier or oxfmt, and Pint; --no-format or LYNGO_NO_FORMAT=1 turns it off)
   lyngo translate <code> [<code>…]  fill every key a language's catalog lacks, from the primary catalog
   lyngo check <file>                the user-facing strings of one file
   lyngo lookup <text> [<text>…]     the keys the project has for these texts: exists, similar keys, refused
@@ -1715,7 +1825,9 @@ function parse(argv) {
   return opts;
 }
 
-(async () => {
+// Required by the tests: the functions only, no command runs.
+if (require.main !== module) module.exports = { detectFormatters, formatFiles };
+else (async () => {
   try {
     const [cmd, ...rest] = process.argv.slice(2);
     if (cmd === '--version' || cmd === '-v' || cmd === 'version') { console.log(VERSION); return; }
