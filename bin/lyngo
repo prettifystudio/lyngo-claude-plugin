@@ -629,21 +629,22 @@ async function scaffold(project, opts = {}) {
     const d = expect(r, 200);
     // The notes are read with or without a patch: the project brief init built is one of them.
     if (!d.patch || !d.patch.trim()) { console.log('Scaffolding: nothing to add.'); for (const n of d.notes || []) console.log('  ' + n); return []; }
-    const tmp = path.join(os.tmpdir(), `lyngo-scaffold-${Date.now()}.patch`);
-    fs.writeFileSync(tmp, d.patch);
-    try {
-      git(['apply', '--whitespace=nowarn', tmp]);
-    } catch (e) {
-      console.error(`lyngo: the scaffolding patch did not apply (${(e.stderr || '').toString().trim()}). It is at ${tmp}`);
+    // A file that does not apply never drops the others (ai-Personal-Task-Manager,
+    // 2026-12-14: an i18n-setup.ts the server made new took the entry's upgrade with it).
+    const a = applyPatch(d.patch);
+    if (a.failed.length) {
+      const tmp = path.join(os.tmpdir(), `lyngo-scaffold-${Date.now()}.patch`);
+      fs.writeFileSync(tmp, a.failed.map((f) => f.block).join(''));
+      console.error(`lyngo: ${a.applied.length ? 'part of the scaffolding patch' : 'the scaffolding patch'} did not apply. The parts that did not apply are at ${tmp}`);
+      for (const f of a.failed) console.error(`  not applied: ${f.path || 'the patch names no file'} (${f.reason})`);
       process.exitCode = 1;
-      return [];
+      if (!a.applied.length) return [];
     }
-    fs.unlinkSync(tmp);
     console.log('Scaffolding applied:');
-    for (const f of d.files || []) console.log('  ' + f);
+    for (const f of (d.files || []).filter((p) => a.applied.includes(p))) console.log('  ' + f);
     for (const n of d.notes || []) console.log('  ' + n);
-    if (d.install_command) install(d.install_command, opts);
-    return patchPaths(d.patch);
+    if (d.install_command && a.applied.includes('package.json')) install(d.install_command, opts);
+    return a.applied;
   }
   fail('the server kept asking for more files. Run lyngo init again.');
 }

@@ -489,6 +489,29 @@ test('init runs the install command the server names in the repository root, aft
   assert.doesNotMatch(r.stdout, /Run pnpm install/);
 });
 
+// ai-Personal-Task-Manager (2026-12-14): one file block that does not apply
+// (a setup file the working tree already holds) never drops the others.
+test('init applies the scaffold files that apply, names the ones that do not, and exits non-zero', async () => {
+  loggedIn();
+  reset({ scaffold: scaffoldWith('npm install') });
+  const repo = makeRepo();
+  fs.mkdirSync(path.join(repo, 'resources/js'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'resources/js/i18n.ts'), 'export const mine = true;\n');
+  const r = await run(['init', '--yes', '--languages', 'fr'], { cwd: repo });
+  assert.equal(r.code, 1, r.out);
+  assert.match(fs.readFileSync(path.join(repo, 'package.json'), 'utf8'), /"i18next": "\^23\.0\.0"/, 'the block that applies is applied');
+  assert.equal(fs.readFileSync(path.join(repo, 'resources/js/i18n.ts'), 'utf8'), 'export const mine = true;\n', 'the developer\'s file stays');
+  assert.match(r.stderr, /lyngo: part of the scaffolding patch did not apply\. The parts that did not apply are at \S+\.patch/);
+  assert.match(r.stderr, /not applied: resources\/js\/i18n\.ts \(resources\/js\/i18n\.ts: already exists in working directory\)/);
+  assert.match(r.stdout, /Scaffolding applied:\n {2}package\.json\n/);
+  assert.doesNotMatch(r.stdout, /^ {2}resources\/js\/i18n\.ts$/m);
+  assert.ok(fs.existsSync(path.join(scratch, 'install.log')), 'package.json applied: the install runs');
+  const kept = r.stderr.match(/at (\S+\.patch)/)[1];
+  assert.match(fs.readFileSync(kept, 'utf8'), /^\+\+\+ b\/resources\/js\/i18n\.ts$/m);
+  assert.doesNotMatch(fs.readFileSync(kept, 'utf8'), /package\.json/);
+  fs.unlinkSync(kept);
+});
+
 test('init --no-install prints the install command and runs nothing', async () => {
   loggedIn();
   reset({ scaffold: scaffoldWith('yarn install') });
