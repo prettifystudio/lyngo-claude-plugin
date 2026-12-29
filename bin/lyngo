@@ -250,8 +250,16 @@ const RETRY_WAITS = [2, 5, 10];
 const RETRY_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE', 'EAI_AGAIN', 'ENOTFOUND', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT']);
 const RETRY_STATUSES = new Set([502, 503, 504, 520, 521, 522, 523, 524]);
 let quiet = false; // the Stop hook prints one JSON object and nothing else (localizeHook)
+// The server refuses a call over its limit per minute before it runs it, so any
+// call is safe to send again. Five default waits outlast that minute.
+const THROTTLE_WAITS = 5;
+const THROTTLE_DEFAULT_SECONDS = 15;
+const THROTTLE_MAX_SECONDS = 60;
+let throttledSeconds = 0; // all waits of this run; callJob counts them in its time limit
 
-async function request(method, url, { body, auth = true, accept = 'application/json' } = {}) {
+// waitOn429: off in the Stop hook, which Claude Code stops after 10 minutes. It
+// fails at once, and the next stop sends the files that are left.
+async function request(method, url, { body, auth = true, accept = 'application/json', waitOn429 = !quiet } = {}) {
   const headers = { Accept: accept, 'User-Agent': USER_AGENT };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (auth) headers.Authorization = 'Bearer ' + readToken();
@@ -259,11 +267,21 @@ async function request(method, url, { body, auth = true, accept = 'application/j
   if (remote) headers['X-Lyngo-Remote'] = remote;
   const payload = body === undefined ? undefined : JSON.stringify(body);
   let res, text;
-  for (let attempt = 1; ; attempt++) {
+  let throttled = 0;
+  for (let attempt = 1; ;) {
     let problem;
     try {
       res = await fetch(url, { method, headers, body: payload });
       text = await res.text();
+      if (res.status === 429 && waitOn429 && throttled < THROTTLE_WAITS) {
+        const after = Number(res.headers.get('retry-after'));
+        const wait = Math.min(after > 0 ? after : THROTTLE_DEFAULT_SECONDS, THROTTLE_MAX_SECONDS);
+        throttled++;
+        throttledSeconds += wait;
+        console.error(`lyngo: too many calls, trying again in ${wait} s (${throttled}/${THROTTLE_WAITS + 1}).`);
+        await sleep(wait);
+        continue;
+      }
       if (!RETRY_STATUSES.has(res.status)) break;
       problem = 'HTTP ' + res.status;
     } catch (e) {
@@ -275,6 +293,7 @@ async function request(method, url, { body, auth = true, accept = 'application/j
     if (attempt > RETRY_WAITS.length) break;
     const wait = RETRY_WAITS[attempt - 1];
     if (!quiet) console.error(`lyngo: connection problem (${problem}), trying again in ${wait} s (${attempt}/${RETRY_WAITS.length + 1}).`);
+    attempt++;
     await sleep(wait);
   }
   let data = {};
@@ -334,7 +353,9 @@ async function callJob(name, args, progress) {
   for (;;) {
     await sleep(POLL_SECONDS);
     waited += POLL_SECONDS;
+    const before = throttledSeconds;
     const s = await call('job_status', { job: first.job });
+    waited += throttledSeconds - before;
     if (s.status === 'done') return s.result || {};
     if (s.status === 'failed') fail(s.error || `the job ${first.job} failed on the server.`);
     if (waited >= JOB_TIMEOUT_SECONDS) fail(`the server did not finish within ${Math.round(JOB_TIMEOUT_SECONDS / 60)} minutes (job ${first.job}). Run the command again later.`);
@@ -829,15 +850,17 @@ async function init(opts) {
 // `lyngo localize` would create one with the keys of the changed files only
 // (pingcrm, 2026-10-12: 11 of 103 keys). Say so, and fill it on request.
 async function fillMissingCatalogs(project, opts) {
-  const folder = catalogFolder(project);
   const primary = project.primary_language || 'en';
-  const primaryPath = path.join(folder, primary + '.json');
-  if (!readIfFile(primaryPath)) return [];
   const targets = (project.languages || []).filter((l) => l !== primary);
-  const missing = targets.filter((l) => !readIfFile(path.join(folder, l + '.json')));
+  const gaps = new Set();
+  for (const folder of primaryFolders(project)) {
+    const lacking = targets.filter((l) => !readIfFile(`${folder}/${l}.json`));
+    if (!lacking.length) continue;
+    lacking.forEach((l) => gaps.add(l));
+    console.log(`No catalog yet for ${lacking.join(', ')}: ${folder}/<code>.json is missing, and ${primary}.json holds ${catalogTexts(parseCatalog(`${folder}/${primary}.json`)).size} keys that need translating.`);
+  }
+  const missing = targets.filter((l) => gaps.has(l));
   if (!missing.length) return [];
-  const keys = Object.keys(parseCatalog(primaryPath) || {}).length;
-  console.log(`No catalog yet for ${missing.join(', ')}: ${folder}/<code>.json is missing, and ${primary}.json holds ${keys} keys that need translating.`);
   const go = opts.yes ? 'y' : await ask(`Translate ${missing.length === 1 ? 'it' : 'them'} now? [Y/n] `);
   if (go !== null && go !== '' && !/^y/i.test(go)) { console.log(`Later: lyngo translate ${missing.join(' ')}`); return []; }
   if (go === null) { console.log(`Run: lyngo translate ${missing.join(' ')}`); return []; }
@@ -846,9 +869,11 @@ async function fillMissingCatalogs(project, opts) {
   return written;
 }
 
-function catalogFolder(project) { return ((project.i18n && project.i18n.catalog_folder) || 'lang').replace(/\/+$/, ''); }
 // Both JSON catalog folders: Laravel's lang and the frontend's own, in the order the server merges them.
-const catalogFolders = (i18n) => [...new Set([i18n?.catalog_folder || 'lang', i18n?.js_catalog_folder].filter(Boolean).map((f) => f.replace(/\/+$/, '')))];
+// The status tool and /cli/projects name them differently.
+const catalogFolders = (i18n) => [...new Set([i18n?.catalog_folder || i18n?.lang_directory || 'lang', i18n?.js_catalog_folder || i18n?.js_catalog_dir].filter(Boolean).map((f) => f.replace(/\/+$/, '')))];
+// Those that hold a primary catalog. One that is not UTF-8 counts, so that translate names it.
+const primaryFolders = (project) => catalogFolders(project.i18n).filter((f) => { const p = `${f}/${project.primary_language || 'en'}.json`; return fs.existsSync(p) && readIfFile(p)?.trim() !== ''; });
 function parseCatalog(p) { try { return JSON.parse(readIfFile(p) || ''); } catch { return null; } }
 // A catalog's keys as the server reads them: nested keys joined with dots, string values only.
 function flatCatalog(data, prefix = '', out = {}) {
@@ -859,6 +884,16 @@ function flatCatalog(data, prefix = '', out = {}) {
   }
   return out;
 }
+// Every value with the groups it sits in; a list is one value.
+function* catalogLeaves(data, groups = []) {
+  for (const [k, v] of Object.entries(data && typeof data === 'object' ? data : {})) {
+    if (v && typeof v === 'object' && !Array.isArray(v)) yield* catalogLeaves(v, [...groups, k]);
+    else yield [[...groups, k], v];
+  }
+}
+// The texts of a primary catalog: dotted key => its path. A blank one has nothing to translate.
+const catalogTexts = (data) => new Map([...catalogLeaves(data)].filter(([, v]) => typeof v === 'string' && v.trim()).map(([p]) => [p.join('.'), p]));
+const untranslatedLine = (code, keys) => `  ${code}: ${keys.length} key${keys.length === 1 ? '' : 's'} not translated yet (${keys.slice(0, 3).map((k) => JSON.stringify(k)).join(', ')}${keys.length > 3 ? ', …' : ''}): run lyngo translate ${code}`;
 
 // The server's warnings: texts left as written, values a database may store,
 // machine text kept in a catalog. Every one is printed: they are the report, and
@@ -921,38 +956,68 @@ async function translate(opts) {
 }
 
 async function translateLanguage(code, project) {
-  const folder = catalogFolder(project);
   const primary = project.primary_language || 'en';
-  const primaryPath = path.join(folder, primary + '.json');
-  const targetPath = path.join(folder, code + '.json');
+  const folders = primaryFolders(project);
+  if (!folders.length) fail(`${catalogFolders(project.i18n).map((f) => `${f}/${primary}.json`).join(' and ')} is missing or not valid JSON.`);
+  const written = [];
+  for (const folder of folders) written.push(...await translateCatalog(code, folder, primary, folders.length > 1));
+  return written;
+}
+
+async function translateCatalog(code, folder, primary, several) {
+  const primaryPath = `${folder}/${primary}.json`;
+  const targetPath = `${folder}/${code}.json`;
   const source = parseCatalog(primaryPath);
   if (!source) fail(`${primaryPath} is missing or not valid JSON.`);
-  const current = parseCatalog(targetPath) || {};
-  const missing = Object.keys(source).filter((k) => !(k in current) || String(current[k]).trim() === '');
-  if (!missing.length) { console.log(`${code}: complete, ${Object.keys(source).length} keys.`); return []; }
-  let translated = 0, memory = 0, flagged = [];
+  // Read as empty, a broken file would be written over with its translations lost.
+  if (fs.existsSync(targetPath) && readIfFile(targetPath)?.trim() !== '' && !parseCatalog(targetPath)) fail(`${targetPath} is not valid JSON, so it was not written. Correct it and run the command again.`);
+  const texts = catalogTexts(source);
+  const missing = () => {
+    const held = new Set([...catalogLeaves(parseCatalog(targetPath))].filter(([, v]) => String(v ?? '').trim()).map(([p]) => p.join('.')));
+    return [...texts.keys()].filter((k) => !held.has(k));
+  };
+  let lacking = missing();
+  const total = lacking.length;
+  if (!total) { console.log(`${code}: complete, ${texts.size} keys${several ? ` (${targetPath})` : ''}.`); return []; }
+  let translated = 0, memory = 0, flagged = [], untranslated = [], wrote = false;
   const warnings = new Set();
-  // Each chunk is one job on the server; the returned catalog carries forward.
-  for (let i = 0; i < missing.length; i += 100) {
+  const sent = new Set();
+  // Each chunk is one job on the server; the returned catalog carries forward. A job
+  // fills more than its own keys, so the next chunk is what the file still lacks;
+  // a key goes once, whatever comes back.
+  for (let keys; (keys = lacking.filter((k) => !sent.has(k)).slice(0, 100)).length; lacking = missing()) {
+    for (const k of keys) sent.add(k);
     const r = await callJob('translate', {
-      keys: missing.slice(i, i + 100),
+      keys,
       languages: [code],
       catalogs: [{ path: primaryPath, content: readIfFile(primaryPath) }, { path: targetPath, content: readIfFile(targetPath) || '{}' }],
     });
-    const out = (r.catalogs || []).find((c) => c.path === targetPath || c.path.endsWith('/' + code + '.json'));
-    if (!out) fail(`the server returned no catalog for ${code}.`);
-    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-    fs.writeFileSync(targetPath, out.content);
     const l = (r.report && r.report.languages && r.report.languages[code]) || {};
+    const out = (r.catalogs || []).find((c) => c.path === targetPath);
+    // An older server fills Laravel's folder whatever it is sent: that catalog is not this one.
+    if (!out && l.path !== targetPath) fail(`the server returned no catalog for ${targetPath}. If this is a frontend folder, the server may be older than this CLI.`);
+    if (out) {
+      // An older server cuts a text key at its dots: {"Loading": {"": ...}}.
+      const got = new Map([...catalogLeaves(JSON.parse(out.content))].map(([p]) => [p.join('.'), p]));
+      const cut = lacking.find((k) => texts.get(k).some((name) => name.includes('.') && /\s|^\.|\.$/.test(name)) && got.get(k)?.length > texts.get(k).length);
+      if (cut !== undefined) fail(`the server split the key ${JSON.stringify(cut)} at its dots, so ${targetPath} was not written. The server is older than this CLI.`);
+      fs.mkdirSync(folder, { recursive: true });
+      fs.writeFileSync(targetPath, out.content);
+      wrote = true;
+    }
     translated += l.translated || 0; memory += l.from_memory || 0; flagged.push(...(l.flagged || []));
+    untranslated = l.untranslated || [];
+    if (l.error) warnings.add(String(l.error));
     for (const w of (r.report && r.report.warnings) || []) warnings.add(String(w));
-    if (process.stdout.isTTY) process.stdout.write(`\r${code}: ${Math.min(i + 100, missing.length)}/${missing.length}`);
+    if (process.stdout.isTTY) process.stdout.write(`\r${code}: ${sent.size}/${total}`);
   }
   const flaggedText = flagged.length ? `; ${flagged.length} flagged for review` : '';
   console.log(`${process.stdout.isTTY ? '\r' : ''}${code}: ${translated} translated, ${memory} from memory${flaggedText} -> ${targetPath}`);
   for (const line of flaggedLines(flagged)) console.log(line);
+  const left = [...new Set([...lacking, ...untranslated])];
+  if (left.length) console.log(untranslatedLine(code, left));
   for (const line of warningLines(warnings)) console.log(line);
-  return [targetPath];
+  return wrote ? [targetPath] : [];
 }
 
 // ── onboard: the "copy this into your agent" path ──────────────────────────
@@ -973,7 +1038,7 @@ async function onboard(opts) {
   const report = async (step, st, detail) => {
     const body = { step, state: st, detail: detail ? String(detail).slice(0, 480) : undefined, project_id: projectId || undefined };
     try { body.repo = repoRemote() || undefined; } catch {}
-    try { await api('POST', `/cli/runs/${id}/step`, { auth: !!readToken(false), body }); } catch {}
+    try { await api('POST', `/cli/runs/${id}/step`, { auth: !!readToken(false), body, waitOn429: false }); } catch {}
   };
   const stop = (lines) => {
     console.log('\nWAITING FOR THE PERSON');
@@ -1599,7 +1664,7 @@ async function localize(opts) {
   const fieldLine = report.fieldLines.length > 1 ? fieldNamesLine(report.fieldNames) : report.fieldLines[0];
   if (fieldLine) say(`  ${fieldLine}`);
   if (report.missing.size) say(`  path keys no catalog holds: ${[...report.missing].slice(0, 6).map((k) => JSON.stringify(k)).join(', ')}${report.missing.size > 6 ? ', …' : ''}`);
-  for (const [code, keys] of Object.entries(report.untranslated)) say(`  ${code}: ${keys.length} key${keys.length === 1 ? '' : 's'} not translated yet (${keys.slice(0, 3).map((k) => JSON.stringify(k)).join(', ')}${keys.length > 3 ? ', …' : ''}): run lyngo translate ${code}`);
+  for (const [code, keys] of Object.entries(report.untranslated)) say(untranslatedLine(code, keys));
   for (const sk of report.skipped) say(`  skipped ${sk.path}: ${sk.reason}`);
   for (const note of report.notes) say(`  ${note}`);
   if (!gotPatch) say('  Nothing to change: every string a person reads already goes through an i18n call.');

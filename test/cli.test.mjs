@@ -91,10 +91,10 @@ function handle(req, body) {
     return [status, b];
   }
   if (key === 'GET /cli/projects/status') return next(state.statusSeq);
-  if (key === 'POST /cli/projects/p1/detect') return [200, { i18n: { framework: 'react', library: 'react-i18next' }, summary: 'react, react-i18next, catalogs in lang' }];
+  if (key === 'POST /cli/projects/p1/detect') return [200, { i18n: { framework: 'react', library: 'react-i18next', ...state.detectedI18n }, summary: 'react, react-i18next, catalogs in lang' }];
   if (key === 'PATCH /cli/projects/p1') {
     state.languages = body.languages;
-    return [200, { project: project({ languages: body.languages, primary_language: body.primary_language }) }];
+    return [200, { project: project({ languages: body.languages, primary_language: body.primary_language, i18n: state.detectedI18n || null }) }];
   }
   if (key === 'POST /cli/projects/p1/scaffold') return state.scaffold(body);
   if (key === 'POST /mcp/admin' && state.mcpFail) return state.mcpFail;
@@ -179,7 +179,9 @@ function handle(req, body) {
     const { files } = body.params.arguments;
     const done = files.slice(0, state.localizeBatch).map((f) => f.path);
     state.localized.push(...done);
-    const text = JSON.stringify({ patch: '', report: { files: done.map((p) => ({ path: p, wrapped: [] })), primary: { added: [], already_there: [] }, languages: {}, ...(state.localizeReport || {}) }, deferred: files.slice(state.localizeBatch).map((f) => f.path) });
+    // state.localizeMark: the patch puts one line at the top of each (one-line) file.
+    const patch = state.localizeMark ? files.slice(0, state.localizeBatch).flatMap((f) => [`diff --git a/${f.path} b/${f.path}`, `--- a/${f.path}`, `+++ b/${f.path}`, '@@ -1 +1,2 @@', '+// localized', ' ' + f.content.trimEnd()]).join('\n') + '\n' : '';
+    const text = JSON.stringify({ patch, report: { files: done.map((p) => ({ path: p, wrapped: [] })), primary: { added: [], already_there: [] }, languages: {}, ...(state.localizeReport || {}) }, deferred: files.slice(state.localizeBatch).map((f) => f.path) });
     return [200, { jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text }] } }];
   }
   if (key === 'POST /mcp/admin' && body.params.name === 'localize') {
@@ -204,12 +206,30 @@ function handle(req, body) {
     return [200, { jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: JSON.stringify(state.check) }] } }];
   }
   if (key === 'POST /mcp/admin' && body.params.name === 'translate') {
-    // Fills every requested key with "[code] key"; keeps what the caller sent.
+    // Fills every requested key with "[code] key", in the groups the primary holds it in; keeps what the caller sent.
+    // state.leaves: keys the translator answers nothing for. state.oldServer: it fills lang whatever folder it is sent.
+    // state.fillsAll: a job fills every flat key the primary holds, as the server does up to its budget.
+    // state.splitsKeys: it cuts every key at its dots, as the server did in a nested catalog.
     const a = body.params.arguments;
     const code = a.languages[0];
     const target = a.catalogs.find((c) => c.path.endsWith('/' + code + '.json'));
-    const current = JSON.parse(target.content || '{}');
-    for (const k of a.keys) current[k] = `[${code}] ${k}`;
+    if (state.oldServer && !target.path.startsWith('lang/')) {
+      const text = JSON.stringify({ catalogs: [{ path: `lang/${code}.json`, content: '{"wrong": "folder"}' }], report: { languages: { [code]: { path: `lang/${code}.json`, translated: 1, from_memory: 0, flagged: [] } } } });
+      return [200, { jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text }] } }];
+    }
+    const primary = JSON.parse(a.catalogs.find((c) => c !== target).content);
+    const pathIn = (o, k) => {
+      if (Object.hasOwn(o, k)) return [k];
+      for (const [g, v] of Object.entries(o)) if (v && typeof v === 'object' && k.startsWith(g + '.')) { const rest = pathIn(v, k.slice(g.length + 1)); if (rest) return [g, ...rest]; }
+      return null;
+    };
+    const current = JSON.parse(target.content.trim() || '{}');
+    for (const k of state.fillsAll ? Object.keys(primary) : a.keys) {
+      if (state.leaves?.includes(k)) continue;
+      const groups = state.splitsKeys ? k.split('.') : pathIn(primary, k) || [k];
+      const leaf = groups.pop();
+      groups.reduce((o, g) => (o[g] ??= {}), current)[leaf] = `[${code}] ${k}`;
+    }
     const text = JSON.stringify({ catalogs: [{ path: target.path, content: JSON.stringify(current, null, 2) + '\n' }], report: { languages: { [code]: { translated: a.keys.length, from_memory: 0, flagged: [] } }, ...(state.translateReport || {}) } });
     return [200, { jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text }] } }];
   }
@@ -227,10 +247,10 @@ before(async () => {
     req.on('end', () => {
       const body = raw ? JSON.parse(raw) : null;
       calls.push({ method: req.method, path: new URL(req.url, 'http://x').pathname, url: req.url, headers: req.headers, body, at: Date.now() });
-      // state.faults: one entry per request ('reset' drops the connection, a number is that status), the last one repeats.
+      // state.faults: one entry per request ('reset' drops the connection, a number is that status, with state.headers), the last one repeats.
       const fault = state.faults && next(state.faults);
       if (fault === 'reset') { req.socket.resetAndDestroy(); return; }
-      if (fault) { res.writeHead(fault, { 'Content-Type': 'text/html' }); res.end(`<html>error ${fault}</html>`); return; }
+      if (fault) { res.writeHead(fault, { 'Content-Type': 'text/html', ...state.headers }); res.end(`<html>error ${fault}</html>`); return; }
       // state.headers ride on every answer (X-Lyngo-Cli-Latest...); state.tooOld answers every request with 426 and that body.
       if (state.tooOld) { res.writeHead(426, { 'Content-Type': 'application/json', ...state.headers }); res.end(JSON.stringify(state.tooOld)); return; }
       const [status, payload] = handle(req, body);
@@ -1709,6 +1729,80 @@ test('a 400 or a 404 is never tried again', async () => {
   }
 });
 
+// ── HTTP 429: the server's limit of calls per minute ───────────────────────
+
+const throttleLine = (wait, n) => `lyngo: too many calls, trying again in ${wait} s (${n}/6).\n`;
+
+test('localize --all waits on a 429 in the middle of a run and applies every batch, each job started once', async () => {
+  loggedIn();
+  const repo = makeRepo();
+  for (const name of ['A', 'B']) fs.writeFileSync(path.join(repo, 'resources', 'js', name + '.tsx'), `export const ${name} = 1;\n`);
+  // select_files, status, batch 1 (start, 429 on its poll, running, done), batch 2 (429 on its start, then as usual).
+  reset({ jobs: {}, localizeBatch: 1, localized: [], localizeMark: true, headers: { 'Retry-After': '7' }, faults: [null, null, null, 429, null, null, 429, null] });
+  const r = await run(['localize', '--all'], { cwd: repo });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.stderr, throttleLine(7, 1) + throttleLine(7, 1));
+  const files = ['resources/js/A.tsx', 'resources/js/B.tsx', 'resources/js/app.ts'];
+  assert.deepEqual([...state.localized].sort(), files);
+  for (const f of files) assert.match(fs.readFileSync(path.join(repo, f), 'utf8'), /^\/\/ localized\n[^\n]+\n$/);
+  assert.equal(Object.keys(state.jobs).length, 3);
+  assert.deepEqual(calls[4].body, calls[3].body, 'the same poll goes again');
+  assert.equal(calls[6].body.params.name, 'localize');
+  assert.deepEqual(calls[7].body, calls[6].body, 'the same batch goes again');
+});
+
+test('a server that always answers 429 stops the command after 5 waits; a wait is 15 s without a usable Retry-After, 60 s at most', async () => {
+  loggedIn();
+  const repo = makeRepo();
+  for (const [header, wait] of [[undefined, 15], ['0', 15], ['soon', 15], ['3600', 60]]) {
+    reset({ faults: [429], headers: header === undefined ? {} : { 'Retry-After': header } });
+    const r = await run(['status'], { cwd: repo });
+    assert.equal(r.code, 1);
+    assert.equal(calls.length, 6);
+    assert.equal(r.stderr, [1, 2, 3, 4, 5].map((n) => throttleLine(wait, n)).join('') + 'lyngo: too many calls. Wait a minute and try again.\n');
+  }
+});
+
+test('429 waits and connection problems are counted apart', async () => {
+  loggedIn();
+  reset({ faults: ['reset', 429, 'reset', 429, 429, 'reset', 429, 429, null] });
+  const r = await run(['status'], { cwd: makeRepo() });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(calls.length, 9);
+  assert.equal(r.stderr.match(RETRY_LINE).length, 3);
+  assert.equal(r.stderr.match(/too many calls, trying again/g).length, 5);
+});
+
+test('429 waits while a job is polled count in the job time limit', async () => {
+  loggedIn();
+  // status, start, then one 429 before each "running": 62.5 s a poll, so the second one passes the limit.
+  reset({ jobs: {}, jobRunning: 1e9, headers: { 'Retry-After': '60' }, faults: [null, null, 429, null, 429, null] });
+  const r = await run(['localize'], { cwd: helloRepo(), env: { LYNGO_JOB_TIMEOUT: '120' } });
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /the server did not finish within 2 minutes \(job job-1\)/);
+  assert.equal(state.jobs['job-1'].polls, 2);
+});
+
+test('localize --hook does not wait on a 429: one JSON object, nothing on stderr', async () => {
+  loggedIn();
+  reset({ faults: [429, null], headers: { 'Retry-After': '7' } });
+  const r = await run(['localize', '--hook'], { cwd: helloRepo(), input: STOP });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.stderr, '');
+  assert.equal(calls.length, 1);
+  assert.equal(r.stdout.trim().split('\n').length, 1);
+  assert.equal(JSON.parse(r.stdout).systemMessage, 'Lyngo: too many calls. Wait a minute and try again');
+});
+
+test('onboard does not wait on a 429 for a progress report', async () => {
+  loggedIn();
+  reset({ faults: [429, null] });
+  const r = await run(['onboard', '--run=' + 'a'.repeat(24)], { cwd: scratch });
+  assert.equal(r.code, 1);
+  assert.equal(calls.length, 1);
+  assert.doesNotMatch(r.stderr, /too many calls/);
+});
+
 test('localize --hook tries again without a word on the terminal', async () => {
   loggedIn();
   reset({ faults: ['reset', null] });
@@ -2829,4 +2923,152 @@ test('translate groups its warnings the same way', async () => {
   const r = await run(['translate', 'fr'], { cwd: repo });
   assert.equal(r.code, 0, r.out);
   assert.match(r.stdout, /\n {2}warnings \(3\):\n {4}mixed-language source \(2\): resources\/views\/a\.blade\.php:3, resources\/js\/B\.vue:9\n {4}Machine text kept in the catalog: Key 3\n$/);
+});
+
+// ── translate: every key at its leaf, in every catalog folder ──────────────
+
+const JS_DIR = 'resources/js/locales';
+// A repository with these catalogs, translated to fr; `sent` is each job's keys with the catalogs' folder.
+async function translateFr(files, over = {}) {
+  loggedIn();
+  const repo = makeRepo();
+  for (const [p, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(repo, p)), { recursive: true });
+    fs.writeFileSync(path.join(repo, p), typeof content === 'string' ? content : JSON.stringify(content, null, 2) + '\n');
+  }
+  reset(over);
+  const r = await run(['translate', 'fr'], { cwd: repo });
+  const sent = mcpCalls().filter((c) => c.body.params.name === 'translate').map((c) => [path.dirname(c.body.params.arguments.catalogs[0].path), c.body.params.arguments.keys]);
+  const read = (p) => { try { return JSON.parse(fs.readFileSync(path.join(repo, p), 'utf8')); } catch { return null; } };
+  return { r, sent, read, repo };
+}
+
+const NESTED = { servers: { create: { title: 'Create server', help: 'Pick a name' } }, nav: { home: 'Home' } };
+for (const [name, fr, keys] of [
+  ['a missing leaf', { servers: { create: { title: 'Créer' } }, nav: { home: 'Accueil' } }, ['servers.create.help']],
+  ['a blank leaf', { servers: { create: { title: '', help: 'Aide' } }, nav: { home: '  ' } }, ['servers.create.title', 'nav.home']],
+  ['a missing group', { nav: { home: 'Accueil' } }, ['servers.create.title', 'servers.create.help']],
+]) {
+  test(`translate finds ${name} of a nested catalog`, async () => {
+    const { r, sent, read, repo } = await translateFr({ 'lang/en.json': NESTED, 'lang/fr.json': fr });
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual(sent, [['lang', keys]]);
+    const out = read('lang/fr.json');
+    for (const k of keys) assert.equal(k.split('.').reduce((o, g) => o[g], out), `[fr] ${k}`);
+    assert.deepEqual(Object.keys(out).sort(), ['nav', 'servers']);
+    assert.match((await run(['translate', 'fr'], { cwd: repo })).stdout, /fr: complete, 3 keys\.\n/);
+  });
+}
+
+test('translate keeps a flat key with dots whole, beside groups, and finds a key in the other form', async () => {
+  const en = { 'All rights reserved.': 'All rights reserved.', 'flat.key': 'Flat', 'a.b': 'B', nav: { 'Sign out': 'Sign out', home: 'Home' } };
+  const { r, sent, read } = await translateFr({ 'lang/en.json': en, 'lang/fr.json': { a: { b: 'Bé' }, 'nav.home': 'Accueil' } });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(sent, [['lang', ['All rights reserved.', 'flat.key', 'nav.Sign out']]]);
+  assert.equal(read('lang/fr.json')['All rights reserved.'], '[fr] All rights reserved.');
+  assert.equal(read('lang/fr.json')['flat.key'], '[fr] flat.key');
+});
+
+test('translate neither sends nor counts a leaf with no text: blank in the primary, a list, a number, null', async () => {
+  const en = { a: 'A', blank: '', g: { blank: '  ', n: 5, z: null, on: true, steps: ['One', 'Two'], rows: [{ t: 'T' }] } };
+  const { r, sent, repo } = await translateFr({ 'lang/en.json': en });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(sent, [['lang', ['a']]]);
+  assert.match((await run(['translate', 'fr'], { cwd: repo })).stdout, /fr: complete, 1 keys\.\n/);
+});
+
+test('translate reads a number the target holds as a value', async () => {
+  const { r, sent } = await translateFr({ 'lang/en.json': { a: 'A', b: 'B' }, 'lang/fr.json': { a: 5, b: null } });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(sent, [['lang', ['b']]]);
+});
+
+test('translate fills the JS catalog folder when it alone holds a primary catalog', async () => {
+  const { r, sent, read } = await translateFr({ [`${JS_DIR}/en.json`]: NESTED, 'lang/en.json': '' }, { jsCatalogFolder: JS_DIR });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(sent, [[JS_DIR, ['servers.create.title', 'servers.create.help', 'nav.home']]]);
+  assert.equal(read(`${JS_DIR}/fr.json`).nav.home, '[fr] nav.home');
+  assert.equal(read('lang/fr.json'), null);
+});
+
+test('translate fills both catalog folders and names each file', async () => {
+  const { r, sent, repo } = await translateFr({ 'lang/en.json': { Save: 'Save' }, 'lang/fr.json': { Save: 'Enregistrer' }, [`${JS_DIR}/en.json`]: NESTED }, { jsCatalogFolder: JS_DIR });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(sent.map(([dir]) => dir), [JS_DIR]);
+  assert.match(r.stdout, /fr: complete, 1 keys \(lang\/fr\.json\)\.\nfr: 3 translated, 0 from memory -> resources\/js\/locales\/fr\.json\n/);
+  assert.match((await run(['translate', 'fr'], { cwd: repo })).stdout, /complete, 1 keys \(lang\/fr\.json\)\.\nfr: complete, 3 keys \(resources\/js\/locales\/fr\.json\)\./);
+});
+
+test('translate fails when no folder holds a primary catalog, and when one is broken', async () => {
+  const none = await translateFr({}, { jsCatalogFolder: JS_DIR });
+  assert.equal(none.r.code, 1);
+  assert.match(none.r.stderr, /lang\/en\.json and resources\/js\/locales\/en\.json is missing or not valid JSON/);
+  fs.rmSync(none.repo, { recursive: true });
+  const broken = await translateFr({ 'lang/en.json': { a: 'A' }, [`${JS_DIR}/en.json`]: '{oops' }, { jsCatalogFolder: JS_DIR });
+  assert.equal(broken.r.code, 1);
+  assert.match(broken.r.stderr, /resources\/js\/locales\/en\.json is missing or not valid JSON/);
+});
+
+test('translate names the keys the server left untranslated, asks for each once, and does not call the language complete', async () => {
+  const left = { leaves: ['nav.home'], translateReport: { languages: { fr: { translated: 2, from_memory: 0, flagged: [], untranslated: ['nav.home', 'Held text'] } } } };
+  const { r, sent, repo } = await translateFr({ 'lang/en.json': NESTED }, left);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(sent.length, 1);
+  assert.match(r.stdout, /fr: 2 translated, 0 from memory -> lang\/fr\.json\n {2}fr: 2 keys not translated yet \("nav\.home", "Held text"\): run lyngo translate fr\n/);
+  assert.doesNotMatch(r.stdout, /complete/);
+  // An older server does not report the key: the file says it.
+  reset({ leaves: ['nav.home'] });
+  assert.match((await run(['translate', 'fr'], { cwd: repo })).stdout, /fr: 1 key not translated yet \("nav\.home"\)/);
+});
+
+test('translate writes nothing an older server gets wrong: the other folder\'s catalog, a text key cut at its dots', async () => {
+  const js = await translateFr({ [`${JS_DIR}/en.json`]: NESTED }, { jsCatalogFolder: JS_DIR, oldServer: true });
+  assert.equal(js.r.code, 1);
+  assert.match(js.r.stderr, /the server returned no catalog for resources\/js\/locales\/fr\.json/);
+  assert.equal(js.sent.length, 1);
+  assert.equal(js.read(`${JS_DIR}/fr.json`) ?? js.read('lang/fr.json'), null);
+  fs.rmSync(js.repo, { recursive: true });
+  const cut = await translateFr({ 'lang/en.json': { ...NESTED, 'Loading...': 'Loading...' }, 'lang/fr.json': { nav: { home: 'Accueil' } } }, { splitsKeys: true });
+  assert.equal(cut.r.code, 1);
+  assert.match(cut.r.stderr, /split the key "Loading\.\.\." at its dots, so lang\/fr\.json was not written/);
+  assert.deepEqual(cut.read('lang/fr.json'), { nav: { home: 'Accueil' } });
+});
+
+test('translate leaves a target catalog it cannot read as it is, and fills an empty file', async () => {
+  loggedIn();
+  const repo = makeRepo();
+  fs.mkdirSync(path.join(repo, 'lang'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'lang/en.json'), JSON.stringify(NESTED));
+  const target = path.join(repo, 'lang/fr.json');
+  for (const bytes of [Buffer.from('{"nav": {"home": "Accueil",}}'), Buffer.from('{"nav": "\xe9"}', 'latin1')]) {
+    fs.writeFileSync(target, bytes);
+    reset();
+    const r = await run(['translate', 'fr'], { cwd: repo });
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /lang\/fr\.json is not valid JSON, so it was not written/);
+    assert.deepEqual(fs.readFileSync(target), bytes);
+  }
+  fs.writeFileSync(target, '\n');
+  reset();
+  const r = await run(['translate', 'fr'], { cwd: repo });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(JSON.parse(fs.readFileSync(target, 'utf8')).nav.home, '[fr] nav.home');
+});
+
+test('translate sends no second job for keys the first one filled', async () => {
+  const { r, sent } = await translateFr({ 'lang/en.json': Object.fromEntries(Array.from({ length: 130 }, (_, i) => [`Key ${i}`, 'x'])) }, { fillsAll: true });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(sent.length, 1);
+});
+
+test('init offers to fill the JS catalog folder too, with its true key count', async () => {
+  loggedIn();
+  const repo = makeRepo();
+  fs.mkdirSync(path.join(repo, JS_DIR), { recursive: true });
+  fs.writeFileSync(path.join(repo, JS_DIR, 'en.json'), JSON.stringify(NESTED));
+  reset({ detectedI18n: { js_catalog_dir: JS_DIR } });
+  const r = await run(['init', '--languages', 'fr', '--yes'], { cwd: repo });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.stdout, /No catalog yet for fr: resources\/js\/locales\/<code>\.json is missing, and en\.json holds 3 keys/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(repo, JS_DIR, 'fr.json'), 'utf8')).nav.home, '[fr] nav.home');
 });
