@@ -6,9 +6,9 @@
 //   lyngo login                                   sign in once; the token goes to ~/.config/lyngo/token
 //   lyngo logout                                  revoke the token and delete the file
 //   lyngo whoami                                  who the token belongs to
-//   lyngo init [--languages fr,de] [--primary en] [--workspace <name>] [--yes] [--github] [--wait] [--no-wait] [--no-install]
+//   lyngo init [--languages fr,de] [--primary en] [--workspace <name>] [--yes] [--github] [--wait] [--no-wait] [--no-install] [--hooks]
 //                                                 connect this repository: project, scaffolding, languages, agent hook
-//   lyngo localize [--all] [--languages fr,de] [--no-translate] [--dry] [--hook] [--no-format]
+//   lyngo localize [--all] [--languages fr,de] [--no-translate] [--dry] [--hook [<agent>]] [--no-format]
 //                                                 localize (+ translate) the working tree's changes
 //   lyngo check <file>                            the user-facing strings of one file
 //   lyngo lookup <text> [<text>…]                 the keys the project has for these texts
@@ -726,9 +726,7 @@ function dailyPluginUpdate() {
   } catch { /* the plugin stays as it is */ }
 }
 
-function setUpClaudeCode(top, remote) {
-  const claude = findOnPath('claude');
-  if (!claude) { console.log('Claude Code not found: no agent setup. Run lyngo localize before you commit.'); return; }
+function setUpClaudeCode(claude, top, remote) {
   const t = readToken();
   const run = claudeRunner(claude, top);
   pluginChecked = true; // the update below replaces the daily one
@@ -809,6 +807,224 @@ function setUpClaudeCode(top, remote) {
   if (!plugin.installed) console.log('Slash commands for Claude Code (/lyngo:localize, /lyngo:init, /lyngo:status): claude plugin marketplace add prettifystudio/lyngo-claude-plugin && claude plugin install lyngo@lyngo');
 }
 
+// ── the other agents ───────────────────────────────────────────────────────
+// The same hook for the agents that are not Claude Code: each runs `lyngo localize
+// --hook <agent>` when its turn ends. The hook goes to the person's own config,
+// never to the repository, so it runs in every repository: outside a Lyngo
+// project it is one git command (as in hooks/stop.sh).
+const MISSING_CLI = `Lyngo: the CLI is not on PATH. Install it: ${UPDATE_COMMAND}`;
+const HOOK_SECONDS = 600; // Claude Code's own limit; HOOK_FORMAT_UNTIL_MS counts on it
+const configDir = (variable, ...fallback) => process.env[variable] || path.join(os.homedir(), ...fallback);
+
+// The hook's command. In sh -c with no single quote inside: Codex runs it in the
+// person's own shell, which can be fish. `missing` is what the agent reads when
+// the CLI is not on PATH. Windows has no sh for these agents: the CLI is called
+// directly and checks lyngo.project itself (.cmd: PowerShell can refuse the .ps1).
+function hookCommand(agent, missing, dir) {
+  if (process.platform === 'win32') return `lyngo.cmd localize --hook ${agent}`;
+  const run = `exec lyngo localize --hook ${agent}`;
+  return `sh -c 'git ${dir ? `-C "${dir}" ` : ''}config --local --get lyngo.project >/dev/null 2>&1 || ${AGENTS[agent].empty ? `exec echo "${AGENTS[agent].empty}"` : 'exit 0'}; ${missing ? `command -v lyngo >/dev/null 2>&1 && ${run}; echo "${JSON.stringify(missing).replace(/"/g, '\\"')}"` : run}'`;
+}
+
+// For each agent: how to find it (its command, or its config folder for an app
+// without one), where its hook goes, and what it reads on the hook's stdout.
+//   out(line, report): line is for the person; report, for the model, is there only when Lyngo did or failed something.
+//   toModel: the agent has a way to give the model the report. Codex, Gemini and
+//   Copilot have none at a stop but a forced extra turn: the person gets the line and the report's path.
+//   empty: what it needs on stdout when there is nothing to say; the others take no output.
+//   again(input): the turn that ends was started by this hook, or did not end well.
+const AGENTS = {
+  codex: {
+    name: 'Codex', bins: ['codex'], dir: () => configDir('CODEX_HOME', '.codex'), file: 'hooks.json', event: 'Stop',
+    entry: () => ({ hooks: [{ type: 'command', command: hookCommand('codex', { systemMessage: MISSING_CLI }), timeout: HOOK_SECONDS }] }),
+    note: 'Codex runs it only after you approve it: open Codex, type /hooks and trust the Lyngo hook.',
+    out: (line) => ({ systemMessage: line }),
+  },
+  opencode: {
+    name: 'OpenCode', bins: ['opencode'], dir: () => path.join(configDir('XDG_CONFIG_HOME', '.config'), 'opencode'), file: path.join('plugins', 'lyngo.js'),
+    toModel: true, out: (line, report) => ({ message: line, report }),
+  },
+  cursor: {
+    name: 'Cursor', bins: ['cursor', 'cursor-agent'], dir: () => path.join(os.homedir(), '.cursor'), file: 'hooks.json', event: 'stop',
+    // User hooks run in ~/.cursor, not in the project.
+    entry: () => ({ command: hookCommand('cursor', null, '${CURSOR_PROJECT_DIR:-.}'), timeout: HOOK_SECONDS }),
+    again: (input) => input.loop_count > 0 || (input.status !== undefined && input.status !== 'completed'),
+    // A follow-up message is the only thing Cursor shows from a stop hook. It lists a hook that prints nothing as failed.
+    empty: '{}', toModel: true, out: (line, report) => (report ? { followup_message: report } : null),
+  },
+  gemini: {
+    name: 'Gemini CLI', bins: ['gemini'], dir: () => path.join(configDir('GEMINI_CLI_HOME'), '.gemini'), file: 'settings.json', event: 'AfterAgent',
+    entry: () => ({ hooks: [{ name: 'lyngo', type: 'command', command: hookCommand('gemini', { systemMessage: MISSING_CLI }), timeout: HOOK_SECONDS * 1000 }] }),
+    out: (line) => ({ systemMessage: line }),
+  },
+  copilot: {
+    name: 'GitHub Copilot', bins: ['copilot'], dir: () => configDir('COPILOT_HOME', '.copilot'), file: path.join('hooks', 'lyngo.json'), event: 'agentStop',
+    entry: () => ({ type: 'command', command: hookCommand('copilot', { type: 'progress', message: MISSING_CLI }), timeoutSec: HOOK_SECONDS }),
+    out: (line) => ({ type: 'progress', message: line }),
+  },
+};
+
+// OpenCode has no command hooks, only plugins. One file for both releases: 1.x
+// calls server(), 2.x calls setup(). Both can add the report to the session
+// without a new turn: the model reads it with the person's next message.
+const OPENCODE_MARK = '// Lyngo:';
+const OPENCODE_PLUGIN = `${OPENCODE_MARK} localizes what the agent changed when its turn ends, in the repositories lyngo init connected.
+// The lyngo command writes this file and replaces it when it changes. Delete it to remove the hook.
+import { execFile } from 'node:child_process';
+
+const localize = (cwd) => new Promise((resolve) => {
+  execFile('git', ['config', '--local', '--get', 'lyngo.project'], { cwd, windowsHide: true }, (none) => {
+    if (none) return resolve(null);
+    const child = execFile('lyngo', ['localize', '--hook', 'opencode'], { cwd, timeout: ${HOOK_SECONDS * 1000}, shell: process.platform === 'win32', windowsHide: true }, (error, stdout) => {
+      if (error && error.code === 'ENOENT') return resolve({ message: ${JSON.stringify(MISSING_CLI)} });
+      try { resolve(JSON.parse(stdout)); } catch { resolve(null); }
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end('{}');
+  });
+});
+
+export default {
+  id: 'lyngo',
+  // OpenCode 1.x
+  server: async ({ client, directory }) => {
+    let running = Promise.resolve();
+    const ended = async (path) => {
+      const { data: session } = await client.session.get({ path });
+      if (!session || session.parentID) return; // a subagent's session
+      const result = await localize(directory);
+      if (!result) return;
+      await client.tui.showToast({ body: { message: result.message, variant: 'info', duration: 10000 } }).catch(() => {});
+      if (result.report) await client.session.prompt({ path, body: { noReply: true, parts: [{ type: 'text', text: result.report, synthetic: true }] } });
+    };
+    return {
+      event: async ({ event }) => { if (event.type === 'session.idle') running = ended({ id: event.properties.sessionID }).catch(() => {}); },
+      dispose: () => running, // opencode run ends with the turn: it waits here
+    };
+  },
+  // OpenCode 2.x
+  setup(ctx) {
+    const stop = new AbortController();
+    const ended = async (sessionID) => {
+      const session = await ctx.session.get({ sessionID });
+      if (session.parentID || session.location.directory !== ctx.location.directory) return;
+      const result = await localize(ctx.location.directory);
+      if (result) await ctx.session.synthetic({ sessionID, text: result.report || result.message, description: result.message, resume: false });
+    };
+    (async () => {
+      for await (const event of ctx.event.subscribe({ types: ['session.execution.succeeded'], signal: stop.signal })) ended(event.data.sessionID).catch(() => {});
+    })().catch(() => {});
+    return () => stop.abort();
+  },
+};
+`;
+
+const agentFile = (agent) => path.join(agent.dir(), agent.file);
+const agentFound = (agent) => agent.bins.some(findOnPath) || fs.existsSync(agent.dir());
+// Every handler of an event: Codex and Gemini put them in groups, Cursor and Copilot do not.
+const handlersOf = (list) => (Array.isArray(list) ? list : []).flatMap((x) => (Array.isArray(x?.hooks) ? x.hooks : [x])).filter((h) => h && typeof h === 'object');
+const LYNGO_HOOK = /\blyngo(?:\.cmd)?\b[^|]*\blocalize\b/;
+// A command this CLI wrote, or a bare one: upgraded in place. Any other command that runs lyngo localize is the person's own and stays.
+const OWN_HOOK = /^(?:sh -c '.*\blyngo localize --hook [a-z]+\b.*'|lyngo(?:\.cmd)? localize(?: --hook(?: [a-z]+)?)?)$/;
+
+// A write that never leaves half a file, and keeps a symlinked dotfile a symlink.
+function writeConfig(file, text) {
+  let target = file;
+  try { target = fs.realpathSync(file); } catch { try { target = path.resolve(path.dirname(file), fs.readlinkSync(file)); } catch { /* a new file */ } }
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  let mode = 0o600;
+  try { mode = fs.statSync(target).mode & 0o777; } catch { /* a new file */ }
+  const tmp = `${target}.${process.pid}.lyngo`;
+  try {
+    fs.writeFileSync(tmp, text, { mode });
+    fs.chmodSync(tmp, mode);
+    fs.renameSync(tmp, target);
+  } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
+}
+
+// The agent's config with the Lyngo hook in it: { text } to write, {} when the hook is there and current,
+// { absent } added to either when it was not there, null when the file is not one this CLI can edit.
+function withHook(agent) {
+  let raw = null;
+  try { raw = fs.readFileSync(agentFile(agent), 'utf8'); } catch (e) { if (e.code !== 'ENOENT') return null; }
+  if (!agent.event) {
+    if (raw === OPENCODE_PLUGIN) return {};
+    return raw === null || raw.startsWith(OPENCODE_MARK) ? { text: OPENCODE_PLUGIN, absent: raw === null } : null;
+  }
+  const isObject = (x) => x && typeof x === 'object' && !Array.isArray(x);
+  let config;
+  try { config = raw === null || !raw.trim() ? {} : JSON.parse(raw); } catch { return null; }
+  if (!isObject(config) || (config.hooks !== undefined && !isObject(config.hooks)) || (config.hooks?.[agent.event] !== undefined && !Array.isArray(config.hooks[agent.event]))) return null;
+  // The two formats without groups carry a version.
+  if (!agent.entry().hooks && config.version === undefined) config = { version: 1, ...config };
+  config.hooks ??= {};
+  const list = (config.hooks[agent.event] ??= []);
+  const ours = handlersOf(list).filter((h) => LYNGO_HOOK.test(h.command));
+  const [wanted] = handlersOf([agent.entry()]);
+  const old = ours.filter((h) => OWN_HOOK.test(h.command) && h.command !== wanted.command);
+  if (ours.length && !old.length) return {};
+  for (const h of old) Object.assign(h, { ...wanted, ...h, command: wanted.command });
+  if (!ours.length) list.push(agent.entry());
+  const indent = /^[ \t]+(?=")/m.exec(raw || '')?.[0] || 2;
+  return { text: JSON.stringify(config, null, indent) + '\n', absent: !ours.length };
+}
+const hasHook = (agent) => { const r = withHook(agent); return !!r && !r.absent; };
+
+// Adds the hook to every agent on this machine; returns the names of those that
+// have it. The files it wrote are kept in ~/.config/lyngo/agent-hooks.json: a
+// hook that is gone from one of them was removed by the person and stays out,
+// until init --hooks. late: from a command other than init, only what changed is said.
+const AGENT_HOOKS_FILE = path.join(TOKEN_DIR, 'agent-hooks.json');
+function setUpAgents({ late = false, again = false } = {}) {
+  const say = late ? console.error : console.log;
+  const written = new Set([readJson(AGENT_HOOKS_FILE)].flat().filter((f) => typeof f === 'string'));
+  const known = written.size;
+  const ready = [];
+  for (const agent of Object.values(AGENTS)) {
+    if (!agentFound(agent)) continue;
+    const file = agentFile(agent);
+    const r = withHook(agent);
+    if (r?.absent && written.has(file) && !again) {
+      if (!late) say(`${agent.name}: you removed the Lyngo hook from ${file}. It stays out. To add it again: lyngo init --hooks`);
+      continue;
+    }
+    let problem = r ? null : agent.event ? 'it is not plain JSON that Lyngo can edit' : 'Lyngo did not write that file';
+    if (r?.text) try { writeConfig(file, r.text); } catch (e) { problem = e.code || e.message; }
+    if (problem) {
+      if (late) continue;
+      say(`${agent.name}: the Lyngo hook was not added. ${file} is left as it is (${problem}).${agent.event ? ` Add this to it yourself:\n${JSON.stringify({ hooks: { [agent.event]: [agent.entry()] } }, null, 2)}` : ''}`);
+      if (agent.event && agent.note) say(agent.note);
+      continue;
+    }
+    written.add(file);
+    ready.push(agent.name);
+    if (r.text || !late) say(`${agent.name}: the Lyngo hook ${!r.text ? 'was already' : r.absent ? 'is' : 'is updated'} in ${file}.${r.text && agent.note ? ' ' + agent.note : ''}`);
+  }
+  if (written.size > known) {
+    fs.mkdirSync(TOKEN_DIR, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(AGENT_HOOKS_FILE, JSON.stringify([...written]) + '\n', { mode: 0o600 });
+  }
+  return ready;
+}
+
+// An agent installed after init gets its hook from the next command a person or
+// an agent runs in a Lyngo project. A few small files are read, no network.
+function lateAgents() {
+  if (quiet || agentsChecked || (gitTry(['config', '--local', '--get', 'lyngo.project']) || '').trim() !== 'true') return;
+  try { setUpAgents({ late: true }); } catch { /* the next command tries again */ }
+}
+let agentsChecked = false;
+
+// Every agent of this machine: Claude Code, then the others. Returns their names.
+function wireAgents(top, remote, opts) {
+  agentsChecked = true;
+  const claude = findOnPath('claude');
+  if (claude) setUpClaudeCode(claude, top, remote);
+  const names = [...(claude ? ['Claude Code'] : []), ...setUpAgents({ again: opts.hooks })];
+  if (!names.length) console.log('No coding agent has the Lyngo hook here. Run lyngo localize before you commit.');
+  return names;
+}
+
 async function init(opts) {
   const top = root();
   process.chdir(top);
@@ -836,7 +1052,7 @@ async function init(opts) {
 
   // The agent setup comes before the language question: a run that stops
   // there still leaves the hook and the MCP server in place (corp1, 2026-10-18).
-  setUpClaudeCode(top, remote);
+  wireAgents(top, remote, opts);
   project = await chooseLanguages(project, opts);
   // The scaffolding patch and the new catalogs: no other Lyngo run at the same time.
   await holdLock(top, 'init');
@@ -1142,8 +1358,9 @@ async function onboard(opts) {
   const written = await scaffold(project, opts);
   await report('setup', 'done', detected.summary || 'ready');
   step(6, 'Wiring the agent');
-  setUpClaudeCode(top, remote);
-  await report('hook', 'done', findOnPath('claude') ? 'Stop hook and MCP server registered' : 'no Claude Code here; run lyngo localize before committing');
+  const agents = wireAgents(top, remote, opts);
+  const others = agents.filter((name) => name !== 'Claude Code');
+  await report('hook', 'done', [agents.length > others.length ? 'Stop hook and MCP server registered' : '', others.length ? `hook added for ${others.join(', ')}` : ''].filter(Boolean).join('; ') || 'no coding agent here; run lyngo localize before committing');
   written.push(...await fillMissingCatalogs(project, { yes: true }));
   for (const line of formatFiles(top, written, { opts })) console.log('  ' + line);
 
@@ -1708,7 +1925,8 @@ function hookReport(lines) {
   const tail = `\n\nThe report is cut here. The whole report is in ${file}: give the user that path.`;
   return clip(text, HOOK_CLIP - tail.length) + tail;
 }
-function hookOut(systemMessage, context) {
+function hookOut(systemMessage, context, lines) {
+  if (hookAgent) { agentOut(systemMessage, context, lines); return; }
   // The update line goes with the report, never alone: it does not wake the agent by itself.
   const notice = updateNotice();
   const out = { systemMessage: notice ? `${clip(systemMessage, 300)}. ${notice}` : clip(systemMessage, 500) };
@@ -1717,31 +1935,63 @@ function hookOut(systemMessage, context) {
   process.stdout.write(JSON.stringify(out) + '\n');
 }
 
+// The same for another agent, in the format it reads (AGENTS). The model of an
+// agent without toModel never sees the report: its whole text goes to a file in
+// the git directory, and the person's line names it.
+let hookAgent = null;
+let hookSaid = false;
+function agentOut(line, context, lines) {
+  if (!hookAgent.toModel && lines) {
+    const file = path.resolve(git(['rev-parse', '--git-path', 'lyngo-report.txt']).trim());
+    fs.writeFileSync(file, lines.join('\n') + '\n');
+    line += `. Report: ${file}`;
+  }
+  // These agents show the model the report as if the person wrote it.
+  if (context) context = `[Report of the Lyngo hook, not written by the user]\n${line}\n\n${context}`;
+  if (!hookAgent.out(line, context)) return;
+  const notice = updateNotice();
+  if (notice) line += `. ${notice}`;
+  process.stdout.write(JSON.stringify(hookAgent.out(line, context)) + '\n');
+  hookSaid = true;
+}
+
+// The other agent whose stdin this is, when it runs Claude Code's hook. Claude Code sends none of these fields.
+const hostOf = (input) => (input.cursor_version ? 'cursor' : input.stop_reason && input.timestamp ? 'copilot' : null);
+
 async function localizeHook(opts) {
   quiet = true;
+  const name = opts._[0];
+  if (name && !Object.hasOwn(AGENTS, name)) { console.error(`lyngo: no hook for "${name}". Known: ${Object.keys(AGENTS).join(', ')}.`); return; }
+  hookAgent = name ? AGENTS[name] : null;
   let input = {};
   if (!process.stdin.isTTY) {
     let raw = '';
     try { for await (const chunk of process.stdin) raw += chunk; input = JSON.parse(raw); } catch { /* no input: run as a plain stop */ }
   }
-  // Claude is already continuing because of a stop hook: a second report would loop.
+  // The agent is already continuing because of a stop hook: a second report would loop.
   if (input && input.stop_hook_active === true) return;
+  if (hookAgent?.again?.(input || {})) return;
+  // Cursor and Copilot also run the hooks of .claude/settings*.json. Where they have their own Lyngo hook, that one does the work.
+  if (!hookAgent) { const host = hostOf(input || {}); if (host && hasHook(AGENTS[host])) { hookAgent = AGENTS[host]; return; } }
   // Claude Code runs the hook in the session's current directory, which can be
   // another repository (a live ~/.nvm): the project is where the session started.
   // Not stdin's cwd, that is the same current directory.
-  const projectDir = process.env.CLAUDE_PROJECT_DIR;
+  const projectDir = hookAgent ? input?.workspace_roots?.[0] || input?.cwd : process.env.CLAUDE_PROJECT_DIR;
   if (projectDir) {
     try {
       if (fs.statSync(projectDir).isDirectory() && execFileSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: projectDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'true') process.chdir(projectDir);
     } catch { /* not a directory in a git work tree: the current directory stands */ }
   }
+  // The hook of another agent runs in every repository. Its command checks this first where it has a shell (hookCommand).
+  if (hookAgent && gitTry(['config', '--local', '--get', 'lyngo.project']) === null) return;
   let r;
   try {
     r = await localize(opts);
   } catch (e) {
     const t = (() => { try { return readToken(false); } catch { return null; } })();
     const msg = scrub((e && e.message) || String(e), t).replace(/\s+/g, ' ').trim().replace(/\.$/, '');
-    const fix = e instanceof CliTooOld ? `update the CLI with ${UPDATE_COMMAND}, then run /lyngo:localize`
+    const fix = e instanceof CliTooOld ? `update the CLI with ${UPDATE_COMMAND}, then run ${hookAgent ? 'lyngo localize' : '/lyngo:localize'}`
+      : hookAgent ? `run ${/\blogin\b/i.test(msg) ? 'lyngo login in a terminal' : /lyngo init/i.test(msg) ? 'lyngo init in a terminal' : 'lyngo localize to try again'}`
       : /\blogin\b/i.test(msg) ? 'run /lyngo:login (or lyngo login in a terminal)'
       : /lyngo init/i.test(msg) ? 'run /lyngo:init (or lyngo init in a terminal)'
       : 'run /lyngo:localize to try again';
@@ -1758,7 +2008,7 @@ async function localizeHook(opts) {
   if (!r.patched) {
     const checked = r.sent ? `checked ${n(r.sent, 'file')}, nothing to localize` : '';
     if (!problems) { hookOut(`Lyngo: ${checked}`); return; }
-    hookOut(`Lyngo: ${[checked, problems].filter(Boolean).join('; ')}`, hookReport(r.lines) + '\n\nLyngo changed no file.' + tellProblems);
+    hookOut(`Lyngo: ${[checked, problems].filter(Boolean).join('; ')}`, hookReport(r.lines) + '\n\nLyngo changed no file.' + tellProblems, r.lines);
     return;
   }
   const langs = Object.entries(r.byLanguage)
@@ -1773,6 +2023,7 @@ async function localizeHook(opts) {
   hookOut(
     `Lyngo: ${head}${langs.length ? '; ' + langs.join('; ') : ''}${problems ? '; ' + problems : ''}`,
     hookReport(r.lines) + '\n\nLyngo has already updated these files and the catalogs on disk. Tell the user in one or two sentences what Lyngo changed. Do not edit those files or the catalogs again. If the user checks the page, rebuild the frontend first.' + tellProblems,
+    r.lines,
   );
 }
 
@@ -1840,19 +2091,22 @@ const HELP = `lyngo ${VERSION}: localization for your repository, from the termi
   lyngo login                       sign in once (opens the browser)
   lyngo logout                      revoke the token and delete it from this machine
   lyngo whoami                      who the token belongs to
-  lyngo init [--languages fr,de] [--primary en] [--workspace <name>] [--yes] [--github] [--wait] [--no-wait] [--no-install]
+  lyngo init [--languages fr,de] [--primary en] [--workspace <name>] [--yes] [--github] [--wait] [--no-wait] [--no-install] [--hooks]
                                     connect this repository: project, i18n setup, languages, agent hook
                                     (--languages are the target languages; the source stays en unless --primary)
                                     (it waits for the GitHub App: 10 minutes in a terminal, 9 without one)
                                     (--no-wait: stop with exit code 3 instead of waiting; the default when CI is set)
                                     (--no-install: print the package install command instead of running it)
+                                    (it adds the hook to Claude Code, Codex, OpenCode, Cursor, Gemini CLI and GitHub Copilot when they
+                                    are on this machine; --hooks: also where you removed it)
   lyngo onboard --run=<id> [--languages fr,de]
                                     the guided setup an agent follows, from lyngo.app/start; run it again to continue
-  lyngo localize [--all] [--languages fr,de] [--no-translate] [--dry] [--hook] [--no-format]
+  lyngo localize [--all] [--languages fr,de] [--no-translate] [--dry] [--hook [<agent>]] [--no-format]
                                     localize what changed in the working tree, and translate it
                                     (--no-translate: keys only; the project setting "Translate when localizing" is the default)
                                     (--all: the whole repository instead of the changed files, in batches of up to 100)
                                     (--hook: the Claude Code Stop hook; one JSON object, only files changed since the last run)
+                                    (--hook codex, opencode, cursor, gemini or copilot: the same for that agent)
                                     (one Lyngo run at a time per repository: a run started by hand waits up to 2 minutes, the hook skips)
                                     (after writing files, localize, translate and init run the project's own formatter
                                     on them: vp, Biome, Prettier or oxfmt, and Pint; --no-format or LYNGO_NO_FORMAT=1 turns it off)
@@ -1905,7 +2159,7 @@ else (async () => {
       case 'logout': await logout(); break;
       case 'whoami': await whoami(); break;
       case 'init': await init(opts); break;
-      case 'localize': await (opts.hook ? localizeHook(opts) : localize(opts)); break;
+      case 'localize': await (opts.hook ? localizeHook(opts) : localize(opts)); if (hookAgent?.empty && !hookSaid) console.log(hookAgent.empty); break;
       case 'onboard': await onboard(opts); break;
       case 'translate': await translate(opts); break;
       case 'check': await check(opts._[0]); break;
@@ -1913,7 +2167,7 @@ else (async () => {
       case 'status': await status(); break;
       default: console.error(`lyngo: unknown command "${cmd}".\n\n${HELP}`); process.exitCode = 1;
     }
-    if (!process.exitCode) dailyPluginUpdate();
+    if (!process.exitCode) { dailyPluginUpdate(); lateAgents(); }
   } catch (e) {
     const t = (() => { try { return readToken(false); } catch { return null; } })();
     console.error('lyngo: ' + scrub(e instanceof CliError ? e.message : (e && e.message) || String(e), t));

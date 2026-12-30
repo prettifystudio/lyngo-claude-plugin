@@ -55,6 +55,9 @@ lyngo init           # project, i18n setup, languages, agent hook
    init adds the hook to `.claude/settings.local.json`; in an open Claude Code
    session it then says to restart: exit, then run `claude --continue` to keep
    the conversation. In a terminal, init never asks for a restart.
+7. When Codex, OpenCode, Cursor, Gemini CLI or GitHub Copilot is on this
+   machine: adds the same hook to that agent's own config (see
+   [The other agents](#the-other-agents)).
 
 Run it again at any time: it prints the state and changes nothing that is
 already set up.
@@ -62,8 +65,9 @@ already set up.
 ## Daily use
 
 - With an agent: build as usual. The hook runs `lyngo localize --hook` at the
-  end of every task. You see one line (what was localized and translated); the
-  agent gets the full report and tells you what changed. It stays silent when
+  end of every task. You see one line (what was localized and translated);
+  Claude Code gets the full report and tells you what changed (for the other
+  agents, see [the table](#the-other-agents)). It stays silent when
   nothing changed, and sends a file again only after it is edited. This is
   also true after a `lyngo localize` or `lyngo localize --all` that you run
   yourself: the next stop sends only the files edited after that run.
@@ -92,8 +96,8 @@ already set up.
 | `lyngo login` | Signs in through the browser and saves the token (mode 600) |
 | `lyngo logout` | Revokes the token and deletes it from this machine |
 | `lyngo whoami` | The account, the token prefix and your workspaces |
-| `lyngo init` | Connects the repository (see above). Flags: `--languages`, `--workspace`, `--yes`, `--github`, `--no-wait`, `--no-install` |
-| `lyngo localize` | Localizes and translates what changed in the working tree, as server jobs of up to 100 files. It sends the catalogs and Laravel's `lang/<code>/*.php` with the files, and prints what the server skipped or left untranslated. Flags: `--all` (the whole repository, in batches), `--languages`, `--no-translate`, `--dry`, `--hook` (the Claude Code Stop hook), `--no-format` |
+| `lyngo init` | Connects the repository (see above). Flags: `--languages`, `--workspace`, `--yes`, `--github`, `--no-wait`, `--no-install`, `--hooks` (add the agent hooks again where you removed them) |
+| `lyngo localize` | Localizes and translates what changed in the working tree, as server jobs of up to 100 files. It sends the catalogs and Laravel's `lang/<code>/*.php` with the files, and prints what the server skipped or left untranslated. Flags: `--all` (the whole repository, in batches), `--languages`, `--no-translate`, `--dry`, `--hook` (the Claude Code Stop hook; `--hook codex` and so on for the other agents), `--no-format` |
 | `lyngo translate <code>…` | Fills every key a language's catalog lacks, from the primary catalog, as server jobs of 100 keys |
 | `lyngo check <file>` | The user-facing strings of one file |
 | `lyngo lookup <text>…` | For each text: the key exists, similar keys, refused, the languages that have it. It reads the working tree's JSON catalogs first, so a key a run added and nobody pushed yet counts |
@@ -143,6 +147,39 @@ Claude Code updates only Anthropic's own marketplaces by itself. So `lyngo init`
 and once a day every other `lyngo` command (never the Stop hook), updates the
 plugin when it is older than the CLI. The new plugin loads when Claude Code
 starts next.
+
+## The other agents
+
+`lyngo init` adds the hook to each of these agents that it finds: its command is
+on PATH, or its config folder exists. When you install an agent later, the next
+`lyngo` command that you run in a Lyngo project adds it and says so in one line.
+The hook goes to your own config, never to the repository. Outside a Lyngo
+project it runs one git command and stops.
+
+| Agent | Where the hook goes | What you see when the agent finishes | What the agent gets |
+|---|---|---|---|
+| Codex | `~/.codex/hooks.json` (`Stop`) | One line, with the path of the report | Nothing |
+| OpenCode 1.18.29 or newer, and 2.x | `~/.config/opencode/plugins/lyngo.js` | One line | The report, with your next message |
+| Cursor | `~/.cursor/hooks.json` (`stop`) | The report as a follow-up message | One extra turn, only when Lyngo changed files or has a problem to report |
+| Gemini CLI | `~/.gemini/settings.json` (`AfterAgent`) | One line, with the path of the report | Nothing |
+| GitHub Copilot CLI, and the Copilot agent in VS Code | `~/.copilot/hooks/lyngo.json` (`agentStop`) | One line, with the path of the report | Nothing |
+
+`CODEX_HOME`, `XDG_CONFIG_HOME`, `GEMINI_CLI_HOME` and `COPILOT_HOME` are followed.
+The report is `.git/lyngo-report.txt`; git never tracks it.
+
+- **Codex asks for your approval.** It runs a new or changed hook only after you
+  trust it: open Codex, type `/hooks` and trust the Lyngo hook.
+- **To remove a hook**, delete the Lyngo entry from the file, or delete
+  `lyngo.js` or `lyngo.json`. It stays out. `lyngo init --hooks` adds it again.
+- **Your config is kept.** Lyngo adds its entry and changes nothing else. A file
+  that is not plain JSON (one with comments, for example) is left as it is, and
+  init prints the lines to add.
+- **One run per stop.** Cursor and Copilot can also run the hooks of
+  `.claude/settings.json`. Where they have their own Lyngo hook, Claude Code's
+  hook does nothing in them.
+- **Limits.** `opencode run` of OpenCode 2 ends before the hook can run: run
+  `lyngo localize` after it. In a Cursor workspace with several folders, only the
+  first folder is localized. Cloud agents do not read your own config.
 
 ## Other MCP clients
 

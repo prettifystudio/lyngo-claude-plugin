@@ -19,6 +19,7 @@ const SESSION = { CLAUDECODE: '1' }; // init runs in a Claude Code session
 const PLUGIN_SESSION = { CLAUDECODE: '1', LYNGO_PLUGIN_HOOK: '1' }; // ... that loaded the plugin's hooks at its start
 const TOKEN = 'lyn_' + 'Z'.repeat(40);
 const REMOTE = 'git@github.com:acme/shop.git';
+const AGENT_HOMES = ['CODEX_HOME', 'XDG_CONFIG_HOME', 'GEMINI_CLI_HOME', 'COPILOT_HOME'];
 const PKG = '{\n  "name": "shop"\n}\n';
 
 let server;
@@ -337,6 +338,7 @@ function run(args, { cwd = scratch, pathDirs = [], input, env: extra = {}, bin =
   delete env.LYNGO_URL;
   if (!('CI' in extra)) delete env.CI; // a CI runner sets it; init sees it only where a test says so
   if (!('CLAUDE_PROJECT_DIR' in extra)) delete env.CLAUDE_PROJECT_DIR; // set when the suite runs inside Claude Code: the hook would go there
+  for (const k of AGENT_HOMES) if (!(k in extra)) delete env[k]; // the agents' own config of the person who runs the suite
   for (const k of ['CLAUDECODE', 'LYNGO_PLUGIN_HOOK']) if (!(k in extra)) delete env[k]; // a terminal, unless the test says a session
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [bin, ...args], { cwd, env, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
@@ -1155,14 +1157,16 @@ test('init stops a member with no project and names the owner', async () => {
   assert.match(r.stderr, /Ask Owner Name to run lyngo init\./);
 });
 
-test('init without Claude Code skips the agent setup', async () => {
+test('init with no agent on the machine writes no agent config and says so', async () => {
   loggedIn();
   const repo = makeRepo();
   reset({ scaffold: () => [200, { patch: '', files: [] }] });
   const r = await run(['init', '--yes'], { cwd: repo });
   assert.equal(r.code, 0, r.out);
-  assert.match(r.stdout, /Claude Code not found/);
+  assert.match(r.stdout, /No coding agent has the Lyngo hook here\. Run lyngo localize before you commit\./);
   assert.ok(!fs.existsSync(path.join(repo, '.claude')));
+  assert.deepEqual(fs.readdirSync(home()), ['.config']);
+  assert.deepEqual(fs.readdirSync(path.join(home(), '.config')), ['lyngo']);
 });
 
 test('init needs a login first', async () => {
@@ -3071,4 +3075,274 @@ test('init offers to fill the JS catalog folder too, with its true key count', a
   assert.equal(r.code, 0, r.out);
   assert.match(r.stdout, /No catalog yet for fr: resources\/js\/locales\/<code>\.json is missing, and en\.json holds 3 keys/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(repo, JS_DIR, 'fr.json'), 'utf8')).nav.home, '[fr] nav.home');
+});
+
+// ── the hooks of the other agents ──────────────────────────────────────────
+
+const AGENT_FILES = { codex: '.codex/hooks.json', opencode: '.config/opencode/plugins/lyngo.js', cursor: '.cursor/hooks.json', gemini: '.gemini/settings.json', copilot: '.copilot/hooks/lyngo.json' };
+const AGENT_NAMES = { codex: 'Codex', opencode: 'OpenCode', cursor: 'Cursor', gemini: 'Gemini CLI', copilot: 'GitHub Copilot' };
+const agentFile = (agent) => path.join(home(), AGENT_FILES[agent]);
+const readAgent = (agent) => JSON.parse(fs.readFileSync(agentFile(agent), 'utf8'));
+// Stand-ins on PATH: finding an agent never runs it.
+function stubAgents(...names) {
+  const dir = path.join(scratch, 'agents');
+  fs.mkdirSync(dir, { recursive: true });
+  for (const n of names) fs.writeFileSync(path.join(dir, n), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  return dir;
+}
+const ALL_AGENTS = Object.keys(AGENT_FILES);
+const quietScaffold = () => reset({ languages: ['en', 'fr'], scaffold: () => [200, { patch: '', files: [] }] });
+// The command each JSON config runs, with its time limit in seconds.
+const installed = {
+  codex: () => { const [h] = readAgent('codex').hooks.Stop[0].hooks; return [h.command, h.timeout]; },
+  cursor: () => { const c = readAgent('cursor'); assert.equal(c.version, 1); return [c.hooks.stop[0].command, c.hooks.stop[0].timeout]; },
+  gemini: () => { const [h] = readAgent('gemini').hooks.AfterAgent[0].hooks; return [h.command, h.timeout / 1000]; },
+  copilot: () => { const c = readAgent('copilot'); assert.equal(c.version, 1); return [c.hooks.agentStop[0].command, c.hooks.agentStop[0].timeoutSec]; },
+};
+function markedRepo() { const repo = helloRepo(); g(repo, 'config', '--local', 'lyngo.project', 'true'); return repo; }
+
+test('init adds the hook to every agent on the machine, in the person\'s own config, and a second init changes nothing', async () => {
+  loggedIn();
+  const repo = makeRepo();
+  const pathDirs = [stubAgents(...ALL_AGENTS)];
+  quietScaffold();
+  const r = await run(['init', '--yes'], { cwd: repo, pathDirs });
+  assert.equal(r.code, 0, r.out);
+  for (const a of ALL_AGENTS) assert.ok(r.stdout.includes(`${AGENT_NAMES[a]}: the Lyngo hook is in ${agentFile(a)}.`), r.stdout);
+  assert.match(r.stdout, /open Codex, type \/hooks and trust the Lyngo hook/);
+  assert.doesNotMatch(r.stdout, /No coding agent|Claude Code/);
+  for (const [a, read] of Object.entries(installed)) {
+    const [command, seconds] = read();
+    assert.match(command, new RegExp(`exec lyngo localize --hook ${a}\\b`));
+    assert.equal(seconds, 600, a);
+  }
+  assert.doesNotMatch(g(repo, 'status', '--porcelain', '--untracked-files=all'), /codex|cursor|gemini|copilot|opencode/);
+  const before = ALL_AGENTS.map((a) => fs.readFileSync(agentFile(a), 'utf8'));
+  quietScaffold();
+  const again = await run(['init', '--yes'], { cwd: repo, pathDirs });
+  assert.equal(again.code, 0, again.out);
+  assert.match(again.stdout, /Cursor: the Lyngo hook was already in /);
+  assert.deepEqual(ALL_AGENTS.map((a) => fs.readFileSync(agentFile(a), 'utf8')), before);
+});
+
+test('init finds an app by its config folder, follows the agents\' own folder variables, and leaves absent agents alone', async () => {
+  loggedIn();
+  const repo = makeRepo();
+  fs.mkdirSync(path.join(home(), '.cursor'));
+  const at = (n) => path.join(scratch, 'moved', n);
+  fs.mkdirSync(at('codex'), { recursive: true });
+  quietScaffold();
+  const r = await run(['init', '--yes'], { cwd: repo, pathDirs: [stubAgents('opencode', 'gemini', 'copilot')], env: { CODEX_HOME: at('codex'), XDG_CONFIG_HOME: at('xdg'), GEMINI_CLI_HOME: at('gemini'), COPILOT_HOME: at('copilot') } });
+  assert.equal(r.code, 0, r.out);
+  for (const f of ['codex/hooks.json', 'xdg/opencode/plugins/lyngo.js', 'gemini/.gemini/settings.json', 'copilot/hooks/lyngo.json']) assert.ok(fs.existsSync(at(f)), f);
+  assert.ok(fs.existsSync(agentFile('cursor')));
+  for (const a of ['codex', 'opencode', 'gemini', 'copilot']) assert.ok(!fs.existsSync(agentFile(a)), a);
+});
+
+test('init merges into an agent\'s config: other keys and hooks stay, the indent and a symlink stay, an older Lyngo entry is upgraded in place, a person\'s own Lyngo command stays', async () => {
+  loggedIn();
+  const repo = makeRepo();
+  const write = (agent, text) => { fs.mkdirSync(path.dirname(agentFile(agent)), { recursive: true }); fs.writeFileSync(agentFile(agent), text); };
+  const mine = { matcher: 'x', hooks: [{ type: 'command', command: 'say done' }] };
+  // Codex: a dotfile kept elsewhere, with tabs.
+  const dotfile = path.join(scratch, 'dotfiles', 'codex-hooks.json');
+  fs.mkdirSync(path.dirname(dotfile));
+  fs.writeFileSync(dotfile, JSON.stringify({ description: 'mine', hooks: { Stop: [mine], SessionStart: [mine] } }, null, '\t'), { mode: 0o640 });
+  fs.mkdirSync(path.join(home(), '.codex'));
+  fs.symlinkSync(dotfile, agentFile('codex'));
+  write('gemini', JSON.stringify({ theme: 'dark', hooks: { AfterAgent: [{ hooks: [{ type: 'command', command: 'lyngo localize --hook', timeout: 90000 }] }, mine] } }));
+  write('cursor', JSON.stringify({ version: 1, hooks: { stop: [{ command: 'lyngo localize --hook cursor && say done' }] } }));
+  const cursor = fs.readFileSync(agentFile('cursor'), 'utf8');
+  quietScaffold();
+  const r = await run(['init', '--yes'], { cwd: repo });
+  assert.equal(r.code, 0, r.out);
+  assert.ok(fs.lstatSync(agentFile('codex')).isSymbolicLink());
+  assert.equal(fs.statSync(dotfile).mode & 0o777, 0o640);
+  assert.match(fs.readFileSync(dotfile, 'utf8'), /^\{\n\t"description": "mine"/);
+  const codex = readAgent('codex');
+  assert.deepEqual(codex.hooks.Stop[0], mine);
+  assert.deepEqual(codex.hooks.SessionStart, [mine]);
+  assert.match(codex.hooks.Stop[1].hooks[0].command, /lyngo localize --hook codex/);
+  const gemini = readAgent('gemini');
+  assert.equal(gemini.theme, 'dark');
+  assert.equal(gemini.hooks.AfterAgent.length, 2);
+  assert.match(gemini.hooks.AfterAgent[0].hooks[0].command, /^sh -c '.*lyngo localize --hook gemini/);
+  assert.equal(gemini.hooks.AfterAgent[0].hooks[0].timeout, 90000, 'the person\'s own limit');
+  assert.deepEqual(gemini.hooks.AfterAgent[1], mine);
+  assert.match(r.stdout, /Gemini CLI: the Lyngo hook is updated in /);
+  assert.equal(fs.readFileSync(agentFile('cursor'), 'utf8'), cursor);
+  assert.deepEqual(fs.readdirSync(path.dirname(dotfile)), ['codex-hooks.json'], 'no temporary file left');
+});
+
+test('init leaves a config it cannot read as it is and prints the lines to add', async () => {
+  loggedIn();
+  const repo = makeRepo();
+  const files = { gemini: '{\n  // my theme\n  "theme": "dark"\n}\n', cursor: '{"version":1,"hooks":[]}', codex: '{"hooks":{"Stop":"no"}}', opencode: 'export const Mine = 1;\n' };
+  for (const [a, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(agentFile(a)), { recursive: true }); fs.writeFileSync(agentFile(a), text); }
+  quietScaffold();
+  const r = await run(['init', '--yes'], { cwd: repo });
+  assert.equal(r.code, 0, r.out);
+  for (const [a, text] of Object.entries(files)) {
+    assert.equal(fs.readFileSync(agentFile(a), 'utf8'), text, a);
+    assert.ok(r.stdout.includes(`${AGENT_NAMES[a]}: the Lyngo hook was not added. ${agentFile(a)} is left as it is`), r.stdout);
+  }
+  assert.match(r.stdout, /Add this to it yourself:\n\{\n {2}"hooks": \{\n {4}"AfterAgent": \[/);
+  assert.match(r.stdout, /No coding agent has the Lyngo hook here/);
+});
+
+test('an agent installed after init gets its hook from the next command, once; a hook the person removed stays out until init --hooks', async () => {
+  loggedIn();
+  const repo = makeRepo();
+  const pathDirs = [stubAgents('codex', 'opencode')];
+  const plain = path.join(scratch, 'plain');
+  fs.mkdirSync(plain);
+  assert.equal((await run(['whoami'], { cwd: plain, pathDirs })).code, 0);
+  assert.ok(!fs.existsSync(agentFile('codex')), 'not outside a Lyngo project');
+  const first = await run(['status'], { cwd: repo, pathDirs });
+  assert.match(first.stderr, /Codex: the Lyngo hook is in .*\/hooks and trust the Lyngo hook\.\nOpenCode: the Lyngo hook is in /);
+  assert.doesNotMatch(first.stdout, /Codex|OpenCode/);
+  assert.equal((await run(['status'], { cwd: repo, pathDirs })).stderr, '');
+  fs.writeFileSync(agentFile('codex'), '{"hooks":{}}');
+  fs.rmSync(agentFile('opencode'));
+  assert.equal((await run(['status'], { cwd: repo, pathDirs })).stderr, '');
+  quietScaffold();
+  const init = await run(['init', '--yes'], { cwd: repo, pathDirs });
+  assert.match(init.stdout, /Codex: you removed the Lyngo hook from .* It stays out\. To add it again: lyngo init --hooks/);
+  assert.equal(fs.readFileSync(agentFile('codex'), 'utf8'), '{"hooks":{}}');
+  assert.ok(!fs.existsSync(agentFile('opencode')));
+  quietScaffold();
+  assert.equal((await run(['init', '--yes', '--hooks'], { cwd: repo, pathDirs })).code, 0);
+  assert.match(installed.codex()[0], /lyngo localize --hook codex/);
+  assert.ok(fs.existsSync(agentFile('opencode')));
+});
+
+test('the installed commands run once in a Lyngo project with the agent\'s JSON on stdin, do nothing outside one, and say when the CLI is missing', async () => {
+  loggedIn();
+  const repo = makeRepo();
+  quietScaffold();
+  assert.equal((await run(['init', '--yes'], { cwd: repo, pathDirs: [stubAgents(...ALL_AGENTS)] })).code, 0);
+  const lyngo = stubLyngo();
+  const plain = path.join(scratch, 'plain');
+  fs.mkdirSync(plain);
+  const system = [path.dirname(execFileSync('which', ['git'], { encoding: 'utf8' }).trim()), '/usr/bin', '/bin'].join(':');
+  // Cursor runs a user hook in ~/.cursor and names the project in CURSOR_PROJECT_DIR.
+  const sh = (agent, project, PATH) => spawnSync('/bin/sh', ['-c', installed[agent]()[0]], { cwd: agent === 'cursor' ? path.dirname(agentFile(agent)) : project, input: STOP, encoding: 'utf8', env: { PATH, HOME: home(), ...(agent === 'cursor' ? { CURSOR_PROJECT_DIR: project } : {}) } });
+  for (const agent of Object.keys(installed)) {
+    const out = sh(agent, plain, `${lyngo.dir}:${system}`);
+    assert.deepEqual([out.status, out.stdout, out.stderr], [0, agent === 'cursor' ? '{}\n' : '', ''], agent);
+    assert.equal(lyngo.runs().length, 0, agent);
+    assert.equal(sh(agent, repo, `${lyngo.dir}:${system}`).status, 0, agent);
+    assert.deepEqual(lyngo.runs(), [`lyngo localize --hook ${agent}`]);
+    assert.ok(fs.readFileSync(lyngo.log, 'utf8').includes(STOP), 'stdin reaches the CLI');
+    fs.rmSync(lyngo.log);
+    const missing = sh(agent, repo, system);
+    if (agent === 'cursor') assert.notEqual(missing.status, 0, 'Cursor lists it as failed');
+    else assert.match(JSON.parse(missing.stdout)[agent === 'copilot' ? 'message' : 'systemMessage'], /^Lyngo: the CLI is not on PATH/);
+  }
+});
+
+test('localize --hook <agent> answers in the format of each agent', async () => {
+  loggedIn();
+  const line = 'Lyngo: 1 string localized in 1 file, 1 new key; fr: 1 translated';
+  const report = /^\[Report of the Lyngo hook, not written by the user\]\nLyngo: 1 string .*\n\nlyngo: 1 string localized in 1 file; 1 new key, 0 reused\.\n[\s\S]*Do not edit those files or the catalogs again\./;
+  const repo = markedRepo();
+  const file = path.join(repo, 'resources', 'js', 'Hello.tsx');
+  for (const agent of ALL_AGENTS) {
+    fs.rmSync(hookState(repo), { force: true });
+    fs.writeFileSync(file, 'export const Hello = () => <p>Hello</p>;\n');
+    const input = JSON.stringify(agent === 'cursor' ? { status: 'completed', loop_count: 0, workspace_roots: [repo] } : { cwd: repo, stop_hook_active: false });
+    const r = await run(['localize', '--hook', agent], { cwd: agent === 'cursor' ? home() : repo, input });
+    assert.equal(r.code, 0, r.out);
+    assert.equal(r.stderr, '', agent);
+    const out = JSON.parse(r.stdout);
+    assert.match(fs.readFileSync(file, 'utf8'), /t\('Hello'\)/, agent);
+    const kept = path.join(fs.realpathSync(repo), '.git', 'lyngo-report.txt');
+    if (agent === 'cursor') { assert.deepEqual(Object.keys(out), ['followup_message']); assert.match(out.followup_message, report); }
+    else if (agent === 'opencode') { assert.equal(out.message, line); assert.match(out.report, report); }
+    else {
+      assert.deepEqual(out, agent === 'copilot' ? { type: 'progress', message: `${line}. Report: ${kept}` } : { systemMessage: `${line}. Report: ${kept}` });
+      assert.match(fs.readFileSync(kept, 'utf8'), /^lyngo: 1 string localized in 1 file; 1 new key, 0 reused\.\n/);
+      fs.rmSync(kept);
+    }
+  }
+});
+
+test('localize --hook <agent> with nothing to localize takes no extra turn; an error names a command every agent has, and exits 0', async () => {
+  loggedIn();
+  const repo = markedRepo();
+  reset({ localizeNothing: true });
+  const cursor = await run(['localize', '--hook', 'cursor'], { cwd: repo, input: '{"status":"completed","loop_count":0}' });
+  assert.equal(cursor.stdout, '{}\n');
+  fs.rmSync(hookState(repo));
+  const opencode = JSON.parse((await run(['localize', '--hook', 'opencode'], { cwd: repo, input: '{}' })).stdout);
+  assert.deepEqual(opencode, { message: 'Lyngo: checked 1 file, nothing to localize' });
+  fs.rmSync(hookState(repo));
+  reset({ mcpFail: [401, { error: 'unauthorized' }] });
+  const refused = await run(['localize', '--hook', 'cursor'], { cwd: repo, input: '{}' });
+  assert.equal(refused.code, 0);
+  assert.match(JSON.parse(refused.stdout).followup_message, /with the fix: run lyngo login in a terminal\.$/);
+  const codex = await run(['localize', '--hook', 'codex'], { cwd: repo, input: '{}' });
+  assert.deepEqual(JSON.parse(codex.stdout), { systemMessage: 'Lyngo: the token was refused (revoked or expired). Run lyngo login' });
+});
+
+test('localize --hook <agent> never loops, and does nothing outside a Lyngo project or for an agent it does not know', async () => {
+  loggedIn();
+  const repo = markedRepo();
+  for (const [agent, input] of [['codex', { stop_hook_active: true }], ['gemini', { stop_hook_active: true }], ['copilot', { stop_hook_active: true }], ['cursor', { status: 'completed', loop_count: 1 }], ['cursor', { status: 'aborted', loop_count: 0 }]]) {
+    const r = await run(['localize', '--hook', agent], { cwd: repo, input: JSON.stringify(input) });
+    assert.deepEqual([r.code, r.stdout, r.stderr], [0, agent === 'cursor' ? '{}\n' : '', ''], agent);
+  }
+  const unknown = await run(['localize', '--hook', 'other'], { cwd: repo, input: '{}' });
+  assert.deepEqual([unknown.code, unknown.stdout], [0, '']);
+  g(repo, 'config', '--local', '--unset', 'lyngo.project');
+  const outside = await run(['localize', '--hook', 'codex'], { cwd: repo, input: '{}' });
+  assert.deepEqual([outside.code, outside.out], [0, '']);
+  assert.equal(calls.length, 0);
+});
+
+test('Claude Code\'s hook leaves the stop to the agent\'s own Lyngo hook when Cursor or Copilot runs it too, and runs as before without one', async () => {
+  loggedIn();
+  const repo = markedRepo();
+  const inputs = { cursor: { hook_event_name: 'stop', cursor_version: '2026.12.29', status: 'completed', loop_count: 0 }, copilot: { hook_event_name: 'Stop', timestamp: '2026-12-30T15:20:19.948Z', stop_reason: 'end_turn', stop_hook_active: false } };
+  for (const agent of ['cursor', 'copilot']) {
+    assert.equal((await run(['status'], { cwd: repo, pathDirs: [stubAgents(agent)] })).code, 0);
+    calls = [];
+    const r = await run(['localize', '--hook'], { cwd: repo, input: JSON.stringify(inputs[agent]) });
+    assert.deepEqual([r.code, r.stdout, r.stderr], [0, agent === 'cursor' ? '{}\n' : '', '']);
+    assert.equal(calls.length, 0);
+    fs.rmSync(agentFile(agent));
+  }
+  const alone = await run(['localize', '--hook'], { cwd: repo, input: JSON.stringify(inputs.copilot) });
+  assert.deepEqual(Object.keys(JSON.parse(alone.stdout)), ['systemMessage', 'hookSpecificOutput']);
+});
+
+test('the OpenCode plugin localizes when a session ends, not for a subagent, and hands the report over without a new turn, in both releases', async () => {
+  loggedIn();
+  const repo = markedRepo();
+  assert.equal((await run(['status'], { cwd: repo, pathDirs: [stubAgents('opencode')] })).code, 0);
+  const lyngo = path.join(scratch, 'plugin-lyngo');
+  fs.mkdirSync(lyngo);
+  fs.writeFileSync(path.join(lyngo, 'lyngo'), `#!/bin/sh\necho "$*" >> "${lyngo}/log"\necho '{"message":"Lyngo: done","report":"the report"}'\n`, { mode: 0o755 });
+  // In a process of its own: the plugin reads PATH.
+  const script = `
+    const plugin = (await import(process.argv[1])).default;
+    const said = [];
+    const get = (id) => ({ id, location: { directory: process.cwd() }, ...(id === 'child' ? { parentID: 'top' } : {}) });
+    const client = { session: { get: async ({ path }) => ({ data: get(path.id) }), prompt: async (x) => { said.push(x); } }, tui: { showToast: async (x) => { said.push(x); } } };
+    const one = await plugin.server({ client, directory: process.cwd() });
+    for (const id of ['child', 'top']) { await one.event({ event: { type: 'session.idle', properties: { sessionID: id } } }); await one.dispose(); }
+    await one.event({ event: { type: 'session.status', properties: { sessionID: 'top' } } });
+    await new Promise((resolve) => {
+      const event = { subscribe: async function* ({ types }) { for (const id of ['child', 'top']) yield { type: types[0], data: { sessionID: id } }; } };
+      plugin.setup({ event, location: { directory: process.cwd() }, session: { get: async ({ sessionID }) => get(sessionID), synthetic: async (x) => { said.push(x); resolve(); } } });
+    });
+    console.log(JSON.stringify(said));`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script, agentFile('opencode')], { cwd: repo, encoding: 'utf8', env: { ...process.env, PATH: safePath([lyngo]) } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), [
+    { body: { message: 'Lyngo: done', variant: 'info', duration: 10000 } },
+    { path: { id: 'top' }, body: { noReply: true, parts: [{ type: 'text', text: 'the report', synthetic: true }] } },
+    { sessionID: 'top', text: 'the report', description: 'Lyngo: done', resume: false },
+  ]);
+  assert.equal(fs.readFileSync(path.join(lyngo, 'log'), 'utf8'), 'localize --hook opencode\nlocalize --hook opencode\n');
 });
