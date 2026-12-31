@@ -19,7 +19,7 @@ const SESSION = { CLAUDECODE: '1' }; // init runs in a Claude Code session
 const PLUGIN_SESSION = { CLAUDECODE: '1', LYNGO_PLUGIN_HOOK: '1' }; // ... that loaded the plugin's hooks at its start
 const TOKEN = 'lyn_' + 'Z'.repeat(40);
 const REMOTE = 'git@github.com:acme/shop.git';
-const AGENT_HOMES = ['CODEX_HOME', 'XDG_CONFIG_HOME', 'GEMINI_CLI_HOME', 'COPILOT_HOME'];
+const AGENT_HOMES = ['CODEX_HOME', 'XDG_CONFIG_HOME', 'GEMINI_CLI_HOME', 'COPILOT_HOME', 'GROK_HOME'];
 const PKG = '{\n  "name": "shop"\n}\n';
 
 let server;
@@ -339,7 +339,7 @@ function run(args, { cwd = scratch, pathDirs = [], input, env: extra = {}, bin =
   if (!('CI' in extra)) delete env.CI; // a CI runner sets it; init sees it only where a test says so
   if (!('CLAUDE_PROJECT_DIR' in extra)) delete env.CLAUDE_PROJECT_DIR; // set when the suite runs inside Claude Code: the hook would go there
   for (const k of AGENT_HOMES) if (!(k in extra)) delete env[k]; // the agents' own config of the person who runs the suite
-  for (const k of ['CLAUDECODE', 'LYNGO_PLUGIN_HOOK']) if (!(k in extra)) delete env[k]; // a terminal, unless the test says a session
+  for (const k of ['CLAUDECODE', 'LYNGO_PLUGIN_HOOK', 'GROK_HOOK_EVENT']) if (!(k in extra)) delete env[k]; // a terminal, unless the test says a session
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [bin, ...args], { cwd, env, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
     if (input !== undefined) child.stdin.end(input);
@@ -3079,8 +3079,8 @@ test('init offers to fill the JS catalog folder too, with its true key count', a
 
 // ── the hooks of the other agents ──────────────────────────────────────────
 
-const AGENT_FILES = { codex: '.codex/hooks.json', opencode: '.config/opencode/plugins/lyngo.js', cursor: '.cursor/hooks.json', gemini: '.gemini/settings.json', copilot: '.copilot/hooks/lyngo.json' };
-const AGENT_NAMES = { codex: 'Codex', opencode: 'OpenCode', cursor: 'Cursor', gemini: 'Gemini CLI', copilot: 'GitHub Copilot' };
+const AGENT_FILES = { codex: '.codex/hooks.json', opencode: '.config/opencode/plugins/lyngo.js', grok: '.grok/hooks/lyngo.json', cursor: '.cursor/hooks.json', gemini: '.gemini/settings.json', copilot: '.copilot/hooks/lyngo.json' };
+const AGENT_NAMES = { codex: 'Codex', opencode: 'OpenCode', grok: 'Grok Build CLI', cursor: 'Grok Build desktop app (Cursor)', gemini: 'Gemini CLI', copilot: 'GitHub Copilot' };
 const agentFile = (agent) => path.join(home(), AGENT_FILES[agent]);
 const readAgent = (agent) => JSON.parse(fs.readFileSync(agentFile(agent), 'utf8'));
 // Stand-ins on PATH: finding an agent never runs it.
@@ -3095,6 +3095,7 @@ const quietScaffold = () => reset({ languages: ['en', 'fr'], scaffold: () => [20
 // The command each JSON config runs, with its time limit in seconds.
 const installed = {
   codex: () => { const [h] = readAgent('codex').hooks.Stop[0].hooks; return [h.command, h.timeout]; },
+  grok: () => { const [h] = readAgent('grok').hooks.Stop[0].hooks; return [h.command, h.timeout]; },
   cursor: () => { const c = readAgent('cursor'); assert.equal(c.version, 1); return [c.hooks.stop[0].command, c.hooks.stop[0].timeout]; },
   gemini: () => { const [h] = readAgent('gemini').hooks.AfterAgent[0].hooks; return [h.command, h.timeout / 1000]; },
   copilot: () => { const c = readAgent('copilot'); assert.equal(c.version, 1); return [c.hooks.agentStop[0].command, c.hooks.agentStop[0].timeoutSec]; },
@@ -3110,33 +3111,47 @@ test('init adds the hook to every agent on the machine, in the person\'s own con
   assert.equal(r.code, 0, r.out);
   for (const a of ALL_AGENTS) assert.ok(r.stdout.includes(`${AGENT_NAMES[a]}: the Lyngo hook is in ${agentFile(a)}.`), r.stdout);
   assert.match(r.stdout, /open Codex, type \/hooks and trust the Lyngo hook/);
+  assert.match(r.stdout, /Grok runs it only in folders you trust/);
   assert.doesNotMatch(r.stdout, /No coding agent|Claude Code/);
   for (const [a, read] of Object.entries(installed)) {
     const [command, seconds] = read();
     assert.match(command, new RegExp(`exec lyngo localize --hook ${a}\\b`));
     assert.equal(seconds, 600, a);
   }
-  assert.doesNotMatch(g(repo, 'status', '--porcelain', '--untracked-files=all'), /codex|cursor|gemini|copilot|opencode/);
+  assert.doesNotMatch(g(repo, 'status', '--porcelain', '--untracked-files=all'), /codex|grok|cursor|gemini|copilot|opencode/);
   const before = ALL_AGENTS.map((a) => fs.readFileSync(agentFile(a), 'utf8'));
   quietScaffold();
   const again = await run(['init', '--yes'], { cwd: repo, pathDirs });
   assert.equal(again.code, 0, again.out);
-  assert.match(again.stdout, /Cursor: the Lyngo hook was already in /);
+  assert.match(again.stdout, /Grok Build desktop app \(Cursor\): the Lyngo hook was already in /);
   assert.deepEqual(ALL_AGENTS.map((a) => fs.readFileSync(agentFile(a), 'utf8')), before);
 });
 
 test('init finds an app by its config folder, follows the agents\' own folder variables, and leaves absent agents alone', async () => {
   loggedIn();
   const repo = makeRepo();
-  fs.mkdirSync(path.join(home(), '.cursor'));
+  fs.mkdirSync(path.join(home(), '.cursor', 'extensions'), { recursive: true });
   const at = (n) => path.join(scratch, 'moved', n);
   fs.mkdirSync(at('codex'), { recursive: true });
   quietScaffold();
-  const r = await run(['init', '--yes'], { cwd: repo, pathDirs: [stubAgents('opencode', 'gemini', 'copilot')], env: { CODEX_HOME: at('codex'), XDG_CONFIG_HOME: at('xdg'), GEMINI_CLI_HOME: at('gemini'), COPILOT_HOME: at('copilot') } });
+  const r = await run(['init', '--yes'], { cwd: repo, pathDirs: [stubAgents('opencode', 'grok', 'gemini', 'copilot')], env: { GROK_HOME: at('grok'), CODEX_HOME: at('codex'), XDG_CONFIG_HOME: at('xdg'), GEMINI_CLI_HOME: at('gemini'), COPILOT_HOME: at('copilot') } });
   assert.equal(r.code, 0, r.out);
-  for (const f of ['codex/hooks.json', 'xdg/opencode/plugins/lyngo.js', 'gemini/.gemini/settings.json', 'copilot/hooks/lyngo.json']) assert.ok(fs.existsSync(at(f)), f);
+  for (const f of ['codex/hooks.json', 'xdg/opencode/plugins/lyngo.js', 'grok/hooks/lyngo.json', 'gemini/.gemini/settings.json', 'copilot/hooks/lyngo.json']) assert.ok(fs.existsSync(at(f)), f);
   assert.ok(fs.existsSync(agentFile('cursor')));
-  for (const a of ['codex', 'opencode', 'gemini', 'copilot']) assert.ok(!fs.existsSync(agentFile(a)), a);
+  for (const a of ['codex', 'opencode', 'grok', 'gemini', 'copilot']) assert.ok(!fs.existsSync(agentFile(a)), a);
+});
+
+test('the Grok CLI alone is not the desktop app: its cursor-agent link and its folder in ~/.cursor add no hook there; the older cursor-agent CLI does', async () => {
+  loggedIn();
+  const repo = makeRepo();
+  const pathDirs = [stubAgents('grok')];
+  fs.symlinkSync('grok', path.join(pathDirs[0], 'cursor-agent'));
+  fs.mkdirSync(path.join(home(), '.cursor', 'sandbox-policies'), { recursive: true });
+  assert.match((await run(['status'], { cwd: repo, pathDirs })).stderr, /^Grok Build CLI: the Lyngo hook is in .*\n$/);
+  assert.ok(!fs.existsSync(agentFile('cursor')));
+  fs.rmSync(path.join(pathDirs[0], 'cursor-agent'));
+  stubAgents('cursor-agent');
+  assert.match((await run(['status'], { cwd: repo, pathDirs })).stderr, /^Grok Build desktop app \(Cursor\): the Lyngo hook is in .*\n$/);
 });
 
 test('init merges into an agent\'s config: other keys and hooks stay, the indent and a symlink stay, an older Lyngo entry is upgraded in place, a person\'s own Lyngo command stays', async () => {
@@ -3225,7 +3240,7 @@ test('the installed commands run once in a Lyngo project with the agent\'s JSON 
   const plain = path.join(scratch, 'plain');
   fs.mkdirSync(plain);
   const system = [path.dirname(execFileSync('which', ['git'], { encoding: 'utf8' }).trim()), '/usr/bin', '/bin'].join(':');
-  // Cursor runs a user hook in ~/.cursor and names the project in CURSOR_PROJECT_DIR.
+  // The desktop app runs a user hook in ~/.cursor and names the project in CURSOR_PROJECT_DIR.
   const sh = (agent, project, PATH) => spawnSync('/bin/sh', ['-c', installed[agent]()[0]], { cwd: agent === 'cursor' ? path.dirname(agentFile(agent)) : project, input: STOP, encoding: 'utf8', env: { PATH, HOME: home(), ...(agent === 'cursor' ? { CURSOR_PROJECT_DIR: project } : {}) } });
   for (const agent of Object.keys(installed)) {
     const out = sh(agent, plain, `${lyngo.dir}:${system}`);
@@ -3259,6 +3274,7 @@ test('localize --hook <agent> answers in the format of each agent', async () => 
     const kept = path.join(fs.realpathSync(repo), '.git', 'lyngo-report.txt');
     if (agent === 'cursor') { assert.deepEqual(Object.keys(out), ['followup_message']); assert.match(out.followup_message, report); }
     else if (agent === 'opencode') { assert.equal(out.message, line); assert.match(out.report, report); }
+    else if (agent === 'grok') { assert.equal(out.systemMessage, line); assert.equal(out.hookSpecificOutput.hookEventName, 'Stop'); assert.match(out.hookSpecificOutput.additionalContext, report); }
     else {
       assert.deepEqual(out, agent === 'copilot' ? { type: 'progress', message: `${line}. Report: ${kept}` } : { systemMessage: `${line}. Report: ${kept}` });
       assert.match(fs.readFileSync(kept, 'utf8'), /^lyngo: 1 string localized in 1 file; 1 new key, 0 reused\.\n/);
@@ -3288,7 +3304,7 @@ test('localize --hook <agent> with nothing to localize takes no extra turn; an e
 test('localize --hook <agent> never loops, and does nothing outside a Lyngo project or for an agent it does not know', async () => {
   loggedIn();
   const repo = markedRepo();
-  for (const [agent, input] of [['codex', { stop_hook_active: true }], ['gemini', { stop_hook_active: true }], ['copilot', { stop_hook_active: true }], ['cursor', { status: 'completed', loop_count: 1 }], ['cursor', { status: 'aborted', loop_count: 0 }]]) {
+  for (const [agent, input] of [['codex', { stop_hook_active: true }], ['gemini', { stop_hook_active: true }], ['copilot', { stop_hook_active: true }], ['grok', { reason: 'end_turn', stop_hook_active: true }], ['grok', { reason: 'shutdown', stop_hook_active: false }], ['cursor', { status: 'completed', loop_count: 1 }], ['cursor', { status: 'aborted', loop_count: 0 }]]) {
     const r = await run(['localize', '--hook', agent], { cwd: repo, input: JSON.stringify(input) });
     assert.deepEqual([r.code, r.stdout, r.stderr], [0, agent === 'cursor' ? '{}\n' : '', ''], agent);
   }
@@ -3300,7 +3316,7 @@ test('localize --hook <agent> never loops, and does nothing outside a Lyngo proj
   assert.equal(calls.length, 0);
 });
 
-test('Claude Code\'s hook leaves the stop to the agent\'s own Lyngo hook when Cursor or Copilot runs it too, and runs as before without one', async () => {
+test('Claude Code\'s hook leaves the stop to the agent\'s own Lyngo hook when the desktop app or Copilot runs it too, and runs as before without one', async () => {
   loggedIn();
   const repo = markedRepo();
   const inputs = { cursor: { hook_event_name: 'stop', cursor_version: '2026.12.29', status: 'completed', loop_count: 0 }, copilot: { hook_event_name: 'Stop', timestamp: '2026-12-30T15:20:19.948Z', stop_reason: 'end_turn', stop_hook_active: false } };
@@ -3314,6 +3330,41 @@ test('Claude Code\'s hook leaves the stop to the agent\'s own Lyngo hook when Cu
   }
   const alone = await run(['localize', '--hook'], { cwd: repo, input: JSON.stringify(inputs.copilot) });
   assert.deepEqual(Object.keys(JSON.parse(alone.stdout)), ['systemMessage', 'hookSpecificOutput']);
+  // In the desktop app only a follow-up message is read at a stop.
+  fs.rmSync(hookState(repo), { force: true });
+  fs.writeFileSync(path.join(repo, 'resources', 'js', 'Hello.tsx'), 'export const Hello = () => <p>Hello</p>;\n');
+  const app = await run(['localize', '--hook'], { cwd: repo, input: JSON.stringify(inputs.cursor) });
+  assert.deepEqual(Object.keys(JSON.parse(app.stdout)), ['followup_message']);
+});
+
+// What Grok 2.0.31 sends: its own fields to its own and Claude Code's hooks, Cursor's fields to a hook of ~/.cursor/hooks.json, one hook after the other.
+test('one stop of the Grok CLI is one Lyngo run, whichever hooks are installed, in the format of the hook that does it; a closing session runs none', async () => {
+  loggedIn();
+  const repo = markedRepo();
+  const file = path.join(repo, 'resources', 'js', 'Hello.tsx');
+  const env = { GROK_HOOK_EVENT: 'stop', CLAUDE_PROJECT_DIR: repo };
+  const grok = (reason) => JSON.stringify({ hookEventName: 'stop', hook_event_name: 'Stop', cwd: repo, workspaceRoot: repo, timestamp: '2026-12-31T14:58:34.577830+00:00', reason, stopHookActive: false, stop_hook_active: false });
+  const cursor = JSON.stringify({ hook_event_name: 'stop', cursor_version: 'headless', status: 'completed', loop_count: 0, workspace_roots: [repo] });
+  const hook = (name, reason = 'end_turn') => run(['localize', '--hook', ...(name === 'claude' ? [] : [name])], { cwd: repo, env, input: name === 'cursor' ? cursor : grok(reason) });
+  const format = { grok: 'systemMessage,hookSpecificOutput', claude: 'systemMessage,hookSpecificOutput', cursor: 'followup_message' };
+  for (const hooks of [['grok'], ['claude'], ['cursor'], ['grok', 'claude'], ['claude', 'grok'], ['grok', 'cursor', 'claude'], ['claude', 'cursor', 'grok'], ['cursor', 'claude']]) {
+    fs.rmSync(path.join(home(), '.grok'), { recursive: true, force: true });
+    fs.rmSync(path.join(home(), '.config', 'lyngo', 'agent-hooks.json'), { force: true });
+    if (hooks.includes('grok')) assert.equal((await run(['status'], { cwd: repo, pathDirs: [stubAgents('grok')] })).code, 0);
+    fs.rmSync(hookState(repo), { force: true });
+    fs.writeFileSync(file, 'export const Hello = () => <p>Hello</p>;\n');
+    calls = [];
+    for (const h of hooks.filter((h) => h !== 'cursor')) assert.equal((await hook(h, 'shutdown')).out, '', `${hooks}: ${h} at the end of the session`);
+    assert.equal(calls.length, 0);
+    const worker = hooks.includes('grok') ? 'grok' : hooks[0];
+    for (const h of hooks) {
+      const r = await hook(h);
+      assert.equal(r.code, 0, r.out);
+      if (h === worker) assert.equal(Object.keys(JSON.parse(r.stdout)).join(), format[h], `${hooks}: ${h}`);
+      else assert.equal(r.out, h === 'cursor' ? '{}\n' : '', `${hooks}: ${h}`);
+    }
+    assert.equal(calls.filter((c) => c.body?.params?.name === 'localize').length, 1, `${hooks}`);
+  }
 });
 
 test('the OpenCode plugin localizes when a session ends, not for a subagent, and hands the report over without a new turn, in both releases', async () => {

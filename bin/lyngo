@@ -844,12 +844,25 @@ const AGENTS = {
     name: 'OpenCode', bins: ['opencode'], dir: () => path.join(configDir('XDG_CONFIG_HOME', '.config'), 'opencode'), file: path.join('plugins', 'lyngo.js'),
     toModel: true, out: (line, report) => ({ message: line, report }),
   },
+  grok: {
+    name: 'Grok Build CLI', bins: ['grok'], dir: () => configDir('GROK_HOME', '.grok'), file: path.join('hooks', 'lyngo.json'), event: 'Stop',
+    entry: () => ({ hooks: [{ type: 'command', command: hookCommand('grok', { systemMessage: MISSING_CLI }), timeout: HOOK_SECONDS }] }),
+    note: 'Grok runs it only in folders you trust: say yes when it asks, or type /hooks-trust.',
+    // Grok fires Stop once more when the session closes, also after a failed turn, and stops that hook after 1.5 s.
+    again: (input) => input.reason !== undefined && input.reason !== 'end_turn',
+    // Claude Code's own format, so the answer is the same when Grok runs Claude Code's hook.
+    toModel: true, out: (line, report) => ({ systemMessage: line, ...(report ? { hookSpecificOutput: { hookEventName: 'Stop', additionalContext: report } } : {}) }),
+  },
+  // The desktop app and the older cursor-agent CLI. The id stays: installed hooks call --hook cursor.
   cursor: {
-    name: 'Cursor', bins: ['cursor', 'cursor-agent'], dir: () => path.join(os.homedir(), '.cursor'), file: 'hooks.json', event: 'stop',
+    name: 'Grok Build desktop app (Cursor)', bins: ['cursor', 'cursor-agent'], dir: () => path.join(os.homedir(), '.cursor'), file: 'hooks.json', event: 'stop',
+    // The Grok CLI makes ~/.cursor/sandbox-policies and links cursor-agent to itself: neither is a sign of this app.
+    // A hook written there for nothing would make the CLI report a hook error at every start.
+    found: (agent) => agent.bins.map(findOnPath).some((bin) => bin && !sameFile(bin, findOnPath('grok'))) || listDir(agent.dir()).some((f) => f !== 'sandbox-policies'),
     // User hooks run in ~/.cursor, not in the project.
     entry: () => ({ command: hookCommand('cursor', null, '${CURSOR_PROJECT_DIR:-.}'), timeout: HOOK_SECONDS }),
     again: (input) => input.loop_count > 0 || (input.status !== undefined && input.status !== 'completed'),
-    // A follow-up message is the only thing Cursor shows from a stop hook. It lists a hook that prints nothing as failed.
+    // A follow-up message is the only thing the app shows from a stop hook. It lists a hook that prints nothing as failed.
     empty: '{}', toModel: true, out: (line, report) => (report ? { followup_message: report } : null),
   },
   gemini: {
@@ -920,8 +933,10 @@ export default {
 `;
 
 const agentFile = (agent) => path.join(agent.dir(), agent.file);
-const agentFound = (agent) => agent.bins.some(findOnPath) || fs.existsSync(agent.dir());
-// Every handler of an event: Codex and Gemini put them in groups, Cursor and Copilot do not.
+const listDir = (dir) => { try { return fs.readdirSync(dir); } catch { return []; } };
+const sameFile = (a, b) => { try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return false; } };
+const agentFound = (agent) => (agent.found ? agent.found(agent) : agent.bins.some(findOnPath) || fs.existsSync(agent.dir()));
+// Every handler of an event: Codex, Grok and Gemini put them in groups, Cursor and Copilot do not.
 const handlersOf = (list) => (Array.isArray(list) ? list : []).flatMap((x) => (Array.isArray(x?.hooks) ? x.hooks : [x])).filter((h) => h && typeof h === 'object');
 const LYNGO_HOOK = /\blyngo(?:\.cmd)?\b[^|]*\blocalize\b/;
 // A command this CLI wrote, or a bare one: upgraded in place. Any other command that runs lyngo localize is the person's own and stays.
@@ -1955,8 +1970,9 @@ function agentOut(line, context, lines) {
   hookSaid = true;
 }
 
-// The other agent whose stdin this is, when it runs Claude Code's hook. Claude Code sends none of these fields.
-const hostOf = (input) => (input.cursor_version ? 'cursor' : input.stop_reason && input.timestamp ? 'copilot' : null);
+// The agent that really runs this hook, when it is not Claude Code: some also run the hook files of another agent.
+// Claude Code sends none of these fields. Grok sets its variable for every hook, also one that gets Cursor's fields.
+const hostOf = (input) => (process.env.GROK_HOOK_EVENT ? 'grok' : input.cursor_version ? 'cursor' : input.stop_reason && input.timestamp ? 'copilot' : null);
 
 async function localizeHook(opts) {
   quiet = true;
@@ -1970,13 +1986,16 @@ async function localizeHook(opts) {
   }
   // The agent is already continuing because of a stop hook: a second report would loop.
   if (input && input.stop_hook_active === true) return;
-  if (hookAgent?.again?.(input || {})) return;
-  // Cursor and Copilot also run the hooks of .claude/settings*.json. Where they have their own Lyngo hook, that one does the work.
-  if (!hookAgent) { const host = hostOf(input || {}); if (host && hasHook(AGENTS[host])) { hookAgent = AGENTS[host]; return; } }
+  const host = AGENTS[hostOf(input || {})];
+  if ([hookAgent, host].some((agent) => agent?.again?.(input || {}))) return;
+  // Grok, Cursor and Copilot also run Claude Code's hooks, and Grok can run Cursor's. Where they have their own Lyngo hook, that one does the work.
+  if (host && host !== hookAgent && hasHook(host)) { hookAgent ??= host; return; }
+  // Claude Code's hook alone in Grok or the desktop app answers in their format. In Copilot it keeps Claude Code's.
+  if (host !== AGENTS.copilot) hookAgent ??= host;
   // Claude Code runs the hook in the session's current directory, which can be
   // another repository (a live ~/.nvm): the project is where the session started.
   // Not stdin's cwd, that is the same current directory.
-  const projectDir = hookAgent ? input?.workspace_roots?.[0] || input?.cwd : process.env.CLAUDE_PROJECT_DIR;
+  const projectDir = hookAgent ? input?.workspace_roots?.[0] || input?.workspaceRoot || input?.cwd : process.env.CLAUDE_PROJECT_DIR;
   if (projectDir) {
     try {
       if (fs.statSync(projectDir).isDirectory() && execFileSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: projectDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'true') process.chdir(projectDir);
@@ -2097,8 +2116,8 @@ const HELP = `lyngo ${VERSION}: localization for your repository, from the termi
                                     (it waits for the GitHub App: 10 minutes in a terminal, 9 without one)
                                     (--no-wait: stop with exit code 3 instead of waiting; the default when CI is set)
                                     (--no-install: print the package install command instead of running it)
-                                    (it adds the hook to Claude Code, Codex, OpenCode, Cursor, Gemini CLI and GitHub Copilot when they
-                                    are on this machine; --hooks: also where you removed it)
+                                    (it adds the hook to Claude Code, Codex, OpenCode, the Grok Build CLI and desktop app (Cursor),
+                                    Gemini CLI and GitHub Copilot when they are on this machine; --hooks: also where you removed it)
   lyngo onboard --run=<id> [--languages fr,de]
                                     the guided setup an agent follows, from lyngo.app/start; run it again to continue
   lyngo localize [--all] [--languages fr,de] [--no-translate] [--dry] [--hook [<agent>]] [--no-format]
@@ -2106,7 +2125,7 @@ const HELP = `lyngo ${VERSION}: localization for your repository, from the termi
                                     (--no-translate: keys only; the project setting "Translate when localizing" is the default)
                                     (--all: the whole repository instead of the changed files, in batches of up to 100)
                                     (--hook: the Claude Code Stop hook; one JSON object, only files changed since the last run)
-                                    (--hook codex, opencode, cursor, gemini or copilot: the same for that agent)
+                                    (--hook codex, opencode, grok, cursor (the Grok Build desktop app), gemini or copilot: the same for that agent)
                                     (one Lyngo run at a time per repository: a run started by hand waits up to 2 minutes, the hook skips)
                                     (after writing files, localize, translate and init run the project's own formatter
                                     on them: vp, Biome, Prettier or oxfmt, and Pint; --no-format or LYNGO_NO_FORMAT=1 turns it off)

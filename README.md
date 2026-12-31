@@ -55,9 +55,9 @@ lyngo init           # project, i18n setup, languages, agent hook
    init adds the hook to `.claude/settings.local.json`; in an open Claude Code
    session it then says to restart: exit, then run `claude --continue` to keep
    the conversation. In a terminal, init never asks for a restart.
-7. When Codex, OpenCode, Cursor, Gemini CLI or GitHub Copilot is on this
-   machine: adds the same hook to that agent's own config (see
-   [The other agents](#the-other-agents)).
+7. When Codex, OpenCode, the Grok Build CLI, the Grok Build desktop app
+   (Cursor), Gemini CLI or GitHub Copilot is on this machine: adds the same hook
+   to that agent's own config (see [The other agents](#the-other-agents)).
 
 Run it again at any time: it prints the state and changes nothing that is
 already set up.
@@ -160,26 +160,33 @@ project it runs one git command and stops.
 |---|---|---|---|
 | Codex | `~/.codex/hooks.json` (`Stop`) | One line, with the path of the report | Nothing |
 | OpenCode 1.18.29 or newer, and 2.x | `~/.config/opencode/plugins/lyngo.js` | One line | The report, with your next message |
-| Cursor | `~/.cursor/hooks.json` (`stop`) | The report as a follow-up message | One extra turn, only when Lyngo changed files or has a problem to report |
+| Grok Build CLI (`grok`) | `~/.grok/hooks/lyngo.json` (`Stop`) | One line, then the report as a follow-up message | One extra turn, only when Lyngo changed files or has a problem to report |
+| Grok Build desktop app (Cursor), and the older `cursor-agent` CLI | `~/.cursor/hooks.json` (`stop`) | The report as a follow-up message | One extra turn, only when Lyngo changed files or has a problem to report |
 | Gemini CLI | `~/.gemini/settings.json` (`AfterAgent`) | One line, with the path of the report | Nothing |
 | GitHub Copilot CLI, and the Copilot agent in VS Code | `~/.copilot/hooks/lyngo.json` (`agentStop`) | One line, with the path of the report | Nothing |
 
-`CODEX_HOME`, `XDG_CONFIG_HOME`, `GEMINI_CLI_HOME` and `COPILOT_HOME` are followed.
-The report is `.git/lyngo-report.txt`; git never tracks it.
+`CODEX_HOME`, `XDG_CONFIG_HOME`, `GROK_HOME`, `GEMINI_CLI_HOME` and `COPILOT_HOME`
+are followed. The report is `.git/lyngo-report.txt`; git never tracks it.
 
 - **Codex asks for your approval.** It runs a new or changed hook only after you
   trust it: open Codex, type `/hooks` and trust the Lyngo hook.
+- **Grok asks if you trust the folder.** The `grok` CLI runs hooks only in a
+  folder you trust. While you have a hook of your own, it asks once in each new
+  folder.
+- **`grok` can say "Hooks loaded with 1 error".** It reads the desktop app's
+  `~/.cursor/hooks.json` too, and reports that it does not run the hook there.
+  This is harmless: the CLI uses its own Lyngo hook.
 - **To remove a hook**, delete the Lyngo entry from the file, or delete
   `lyngo.js` or `lyngo.json`. It stays out. `lyngo init --hooks` adds it again.
 - **Your config is kept.** Lyngo adds its entry and changes nothing else. A file
   that is not plain JSON (one with comments, for example) is left as it is, and
   init prints the lines to add.
-- **One run per stop.** Cursor and Copilot can also run the hooks of
-  `.claude/settings.json`. Where they have their own Lyngo hook, Claude Code's
+- **One run per stop.** The Grok Build CLI and desktop app, and Copilot, can also
+  run Claude Code's hooks. Where they have their own Lyngo hook, Claude Code's
   hook does nothing in them.
 - **Limits.** `opencode run` of OpenCode 2 ends before the hook can run: run
-  `lyngo localize` after it. In a Cursor workspace with several folders, only the
-  first folder is localized. Cloud agents do not read your own config.
+  `lyngo localize` after it. In a desktop app workspace with several folders, only
+  the first folder is localized. Cloud agents do not read your own config.
 
 ## Other MCP clients
 
